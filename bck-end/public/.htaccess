@@ -2,6 +2,33 @@
 # Apache (XAMPP or any LAMP host) with mod_rewrite enabled.
 
 Options -Indexes
+
+# The folder above denies everything; this one is the website.
+<IfModule mod_authz_core.c>
+  Require all granted
+</IfModule>
+<IfModule !mod_authz_core.c>
+  Order allow,deny
+  Allow from all
+</IfModule>
+
+# For the pages; the API sends its own, stricter headers (Security\SecurityHeaders).
+<IfModule mod_headers.c>
+  Header setifempty X-Frame-Options "SAMEORIGIN"
+  Header setifempty Content-Security-Policy "frame-ancestors 'self'"
+  Header setifempty X-Content-Type-Options "nosniff"
+  Header setifempty Referrer-Policy "same-origin"
+  # Ask each time whether a file changed; otherwise old scripts keep running after an update.
+  Header setifempty Cache-Control "no-cache"
+</IfModule>
+# Scripts and styles travel compressed. The API compresses its own large answers.
+<IfModule mod_deflate.c>
+  <IfModule mod_filter.c>
+    AddOutputFilterByType DEFLATE text/html text/css text/javascript application/javascript image/svg+xml
+    # Compression changes the ETag, and then unchanged files would be sent again; the file date is enough.
+    FileETag None
+  </IfModule>
+</IfModule>
 <IfModule mod_rewrite.c>
   RewriteEngine On
 
@@ -21,3 +48,7 @@ Options -Indexes
     Deny from all
   </IfModule>
 </FilesMatch>
+
+<IfModule mod_mime.c>
+    AddType font/woff2 .woff2
+</IfModule>

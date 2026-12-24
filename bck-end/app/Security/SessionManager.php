@@ -28,6 +28,7 @@ final class SessionManager
         $secure = Config::bool('SESSION_SECURE_COOKIES', false);
         $lifetime = Config::int('SESSION_LIFETIME_MINUTES', 60) * 60;
 
+        ini_set('session.use_strict_mode', '1'); // never accept a session ID this server did not make
         session_name(self::COOKIE_NAME);
         session_set_cookie_params([
             'lifetime' => 0, // session cookie; server-side timeout governs

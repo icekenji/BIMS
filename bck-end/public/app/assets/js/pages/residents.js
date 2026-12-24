@@ -179,7 +179,7 @@
       ...(W.canViewDocuments()?{'Documents':()=>H.section('Supporting documents',list(support,item=>
         H.kv([['Submission reference',item.requestId],['Submission status',item.submissionStatus],
           ['Resident linkage',item.submissionStatus==='Approved'?'Approved source':'Update awaiting a resident decision']])+
-        H.documentMetadata(item.document)+'<a class="btn sm" href="submissions.html#'+encodeURIComponent(item.requestId)+'">Open supporting submission</a>'))+(photos.length?H.section('Household photo samples',list(photos,entry=>
+        H.documentMetadata(item.document)+'<a class="btn sm" href="submissions.html#'+encodeURIComponent(item.requestId)+'">Open supporting submission</a>'))+(photos.length?H.section('Photos of the house',list(photos,entry=>
         '<a class="btn sm" href="submissions.html#'+encodeURIComponent(entry.requestId)+'">Open authorized source photo</a>')):'')}:{}),
       ...((X.can('documents')||X.can('life-events'))?{'Services & life events':()=>(X.can('documents')?H.section('Document requests',list(linkedDocs,documentDetails)):'')+(X.can('life-events')?H.section('Life events',residencyActions+deathReport+list(linkedEvents,e=>link('life-events',e.id,e.type)+' · '+H.value([e.status,e.date].filter(Boolean).join(' \u00b7 ')))):'')}:{}),
       'Record history':()=>(X.can('review-resident')&&X.can('sensitive')&&r.verificationHistory?.length?H.section('Resident verification',H.verificationHistory(r.verificationHistory)):'')+H.section('Change history',list(state.audit.filter(a=>ids.includes(a.residentId)||ids.some(id=>String(a.record??'').includes(id))),a=>H.value(a.action+' · '+a.user+' · '+a.t)+'<br><small>'+H.value(W.canViewReviewAudit(a)?a.reason:undefined)+'</small>'+(W.canViewReviewAudit(a)&&a.before&&a.after?H.kv(W.staffFields.filter(W.canField).filter(f=>a.before[f.n]!==a.after[f.n]).map(f=>[f.l,String(a.before[f.n]??'—')+' → '+String(a.after[f.n]??'—')])):'')))+H.section('Archived identity references',list((r.legacyIds||[]).map(id=>state.records[id]).filter(record=>X.canIdentifyResident(record)),a=>'<details><summary>'+H.value(a.id+' · '+U.fullName(a))+'</summary>'+H.details(W.staffGroups,W.fromRecord(a))+'</details>'))
@@ -245,7 +245,7 @@
     const groups=(r?W.residentEditGroups(r):W.staffIntakeGroups).map(([title,fields])=>[title,fields.map(field=>
       field.n==='dob'?{...field,hint:'Age from date of birth: <strong data-age aria-live="polite">&mdash;</strong>'}:field)]);
     const fields=groups.flatMap(([,items])=>items);
-    const m=X.modal({title:r?'Edit resident':'Staff resident registration',sub:r?'Record '+r.id+'. Verified identity and linked addresses use their dedicated review workflows.':'The record will be saved directly to the XAMPP database.',size:'lg',body:'<div class="workflow-stack">'+H.form(groups,v)+(r?H.fields([{n:'changeReason',l:'Reason for correction',req:1,t:'textarea'}]):'')+'<div id="possible"></div><p class="workflow-issue" data-issue role="alert"></p></div>',foot:'<button class="btn" data-close>Cancel</button><button class="btn primary" id="save">'+(r?'Save changes':'Save to database')+'</button>'});
+    const m=X.modal({title:r?'Edit resident':'Staff resident registration',sub:r?'Record '+r.id+'. Verified identity and linked addresses use their dedicated review workflows.':'New staff entries go through review.',size:'lg',body:'<div class="workflow-stack">'+H.form(groups,v)+(r?H.fields([{n:'changeReason',l:'Reason for correction',req:1,t:'textarea'}]):'')+'<div id="possible"></div><p class="workflow-issue" data-issue role="alert"></p></div>',foot:'<button class="btn" data-close>Cancel</button><button class="btn primary" id="save">'+(r?'Save changes':'Save to database')+'</button>'});
     H.conditional(m.el,fields,'',()=>({dob:r?.dob}));
     const dob=m.$('[name=dob]');
     if(dob){
@@ -263,7 +263,7 @@
     if(!r){m.el.addEventListener('input',warn);warn();}
     m.$('#save').onclick=()=>{try{
       const data=H.extract(m.el);
-      if(!r){W.submitStaff(data);X.toast('Resident saved','The record was saved to the database.');setTimeout(()=>location.reload(),300);}
+      if(!r){W.submitStaff(data);X.toast('Entry queued','Review in Resident Submissions.');}
       else{
         if(!data.changeReason)throw Error('Enter a correction reason.');
         W.saveResident({id:r.id,...data},data.changeReason,expectedRecord);X.toast('Resident details saved');

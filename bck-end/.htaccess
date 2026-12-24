@@ -1,0 +1,11 @@
+# Nothing in this folder is for the browser except public/, which allows itself.
+# The web root should be public/. This protects .env, storage and the code if the
+# whole folder is ever placed inside htdocs.
+<IfModule mod_authz_core.c>
+  Require all denied
+</IfModule>
+<IfModule !mod_authz_core.c>
+  Order allow,deny
+  Deny from all
+</IfModule>
+Options -Indexes

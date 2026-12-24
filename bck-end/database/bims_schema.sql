@@ -21,11 +21,12 @@ SET FOREIGN_KEY_CHECKS = 0;
 -- ------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS schema_migrations (
   version     VARCHAR(32)  NOT NULL,
+  checksum    CHAR(64)     CHARACTER SET ascii COLLATE ascii_bin NULL, -- of the migration file; filled by scripts/migrate.php
   applied_at  TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (version)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
-INSERT IGNORE INTO schema_migrations (version) VALUES ('1.0.0');
+INSERT IGNORE INTO schema_migrations (version) VALUES ('1.0.0'), ('1.1.0'), ('1.2.0'), ('1.3.0'), ('1.4.0'), ('1.5.0'), ('1.6.0'), ('1.7.0'), ('1.8.0'), ('1.9.0'), ('1.10.0');
 
 -- ------------------------------------------------------------
 -- 1. Deployment settings (key/value; secrets NEVER stored here)
@@ -48,6 +49,11 @@ INSERT INTO settings (setting_key, setting_value) VALUES
   ('demo.phase',           'xampp-demo'),
   ('documents.controlPrefix', 'SD')
 ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value);
+
+-- Newest audit row_hash; written and locked by AuditLog. Never edit by hand.
+INSERT IGNORE INTO settings (setting_key, setting_value) VALUES ('audit.chain_head', '');
+-- Goes up with every save of shared_records.
+INSERT IGNORE INTO settings (setting_key, setting_value) VALUES ('shared.revision', '0');
 
 -- ------------------------------------------------------------
 -- 2. Puroks — exact IDs from frontend config.js (frozen master list)
@@ -130,11 +136,46 @@ CREATE TABLE IF NOT EXISTS staff_sessions (
   issued_at      TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,
   expires_at     TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,
   revoked_at     TIMESTAMP    NULL,
+  two_step_at    TIMESTAMP    NULL,               -- when the code was given; empty = not yet
   ip_hash        CHAR(64)     NULL,               -- hashed, not raw IP
   user_agent     VARCHAR(255) NULL,
   PRIMARY KEY (session_id),
   KEY idx_ss_staff (staff_id, expires_at),
   CONSTRAINT fk_ss_staff FOREIGN KEY (staff_id) REFERENCES staff_accounts (staff_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Two-step sign-in (Security\TwoStep): the authenticator app of each account.
+CREATE TABLE IF NOT EXISTS staff_two_step (
+  staff_id      INT UNSIGNED    NOT NULL,
+  secret_sealed VARCHAR(255)    NOT NULL,                -- encrypted key shared with the app
+  confirmed_at  TIMESTAMP       NULL,                    -- empty = no app connected yet
+  last_step     BIGINT UNSIGNED NOT NULL DEFAULT 0,      -- newest code used, so none works twice
+  created_at    TIMESTAMP       NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (staff_id),
+  CONSTRAINT fk_twostep_staff FOREIGN KEY (staff_id) REFERENCES staff_accounts (staff_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS staff_backup_codes (
+  code_id    INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  staff_id   INT UNSIGNED NOT NULL,
+  code_hash  CHAR(64)     CHARACTER SET ascii COLLATE ascii_bin NOT NULL, -- keyed hash; the code is shown once
+  used_at    TIMESTAMP    NULL,
+  created_at TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (code_id),
+  KEY idx_backupcode_staff (staff_id, used_at),
+  CONSTRAINT fk_backupcode_staff FOREIGN KEY (staff_id) REFERENCES staff_accounts (staff_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Browsers that gave a right code; asked again after TWO_STEP_HOURS.
+CREATE TABLE IF NOT EXISTS staff_trusted_browsers (
+  token_hash  CHAR(64)     CHARACTER SET ascii COLLATE ascii_bin NOT NULL, -- of the cookie
+  staff_id    INT UNSIGNED NOT NULL,
+  user_agent  VARCHAR(255) NULL,
+  verified_at TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  revoked_at  TIMESTAMP    NULL,
+  PRIMARY KEY (token_hash),
+  KEY idx_trusted_staff (staff_id),
+  CONSTRAINT fk_trusted_staff FOREIGN KEY (staff_id) REFERENCES staff_accounts (staff_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- Login throttle (rate limiting) — see Security\RateLimiter
@@ -154,7 +195,7 @@ CREATE TABLE IF NOT EXISTS login_attempts (
 -- ------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS residents (
   resident_id      INT UNSIGNED NOT NULL AUTO_INCREMENT,
-  resident_ref     CHAR(12)     NOT NULL,          -- public permanent ID e.g. RES-000001
+  resident_ref     VARCHAR(40)  NOT NULL,          -- public permanent ID e.g. RES-000001
   last_name        VARCHAR(80)  NOT NULL,
   first_name       VARCHAR(80)  NOT NULL,
   middle_name      VARCHAR(80)  NULL,
@@ -163,7 +204,7 @@ CREATE TABLE IF NOT EXISTS residents (
   birth_date       DATE         NULL,              -- NULL = unknown age (doc 07)
   birth_place      VARCHAR(160) NULL,
   sex              ENUM('male','female','other') NULL,
-  civil_status     ENUM('single','married','widowed','separated','annulled') NULL,
+  civil_status     ENUM('single','married','widowed','separated','annulled','other') NULL,
   citizenship      VARCHAR(60)  NOT NULL DEFAULT 'Filipino',
   house_no         VARCHAR(40)  NULL,
   street           VARCHAR(120) NULL,
@@ -198,94 +239,11 @@ CREATE TABLE IF NOT EXISTS residents_sensitive (
   CONSTRAINT fk_rs_resident FOREIGN KEY (resident_id) REFERENCES residents (resident_id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
--- ------------------------------------------------------------
--- 5. Households, families, occupancy (dated relationships)
--- ------------------------------------------------------------
-CREATE TABLE IF NOT EXISTS households (
-  household_id    INT UNSIGNED  NOT NULL AUTO_INCREMENT,
-  household_ref   CHAR(14)      NOT NULL,
-  head_resident_id INT UNSIGNED NULL,
-  house_no        VARCHAR(40)   NULL,
-  street          VARCHAR(120)  NULL,
-  sitio           VARCHAR(120)  NULL,
-  purok_code      VARCHAR(8)    NULL,
-  building_type   VARCHAR(60)   NULL,
-  tenure          ENUM('owned','rented','leased','informal','government') NULL,
-  occupancy_status ENUM('occupied','vacant','under_construction') NULL,
-  owner_name      VARCHAR(160)  NULL,
-  contact_number  VARCHAR(24)   NULL,
-  monthly_rent    DECIMAL(10,2) NULL,
-  revision        INT UNSIGNED  NOT NULL DEFAULT 1,
-  created_at      TIMESTAMP     NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  updated_at      TIMESTAMP     NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-  is_deleted      TINYINT(1)    NOT NULL DEFAULT 0,
-  PRIMARY KEY (household_id),
-  UNIQUE KEY uq_households_ref (household_ref),
-  KEY idx_hh_purok (purok_code),
-  CONSTRAINT fk_hh_head FOREIGN KEY (head_resident_id) REFERENCES residents (resident_id),
-  CONSTRAINT fk_hh_purok FOREIGN KEY (purok_code) REFERENCES puroks (purok_code)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
-CREATE TABLE IF NOT EXISTS household_members (
-  household_id   INT UNSIGNED NOT NULL,
-  resident_id    INT UNSIGNED NOT NULL,
-  relationship   VARCHAR(40)  NOT NULL,          -- head, spouse, child, ...
-  effective_from DATE         NOT NULL,
-  effective_to   DATE         NULL,               -- NULL = current; dated history (doc 02)
-  recorded_at    TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  PRIMARY KEY (household_id, resident_id, effective_from),
-  CONSTRAINT fk_hm_household FOREIGN KEY (household_id) REFERENCES households (household_id) ON DELETE CASCADE,
-  CONSTRAINT fk_hm_resident  FOREIGN KEY (resident_id)  REFERENCES residents (resident_id)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
-CREATE TABLE IF NOT EXISTS families (
-  family_id     INT UNSIGNED NOT NULL AUTO_INCREMENT,
-  family_ref    CHAR(14)     NOT NULL,
-  household_id  INT UNSIGNED NULL,
-  family_name   VARCHAR(160) NULL,
-  revision      INT UNSIGNED NOT NULL DEFAULT 1,
-  created_at    TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  updated_at    TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-  is_deleted    TINYINT(1)   NOT NULL DEFAULT 0,
-  PRIMARY KEY (family_id),
-  UNIQUE KEY uq_families_ref (family_ref),
-  CONSTRAINT fk_fam_household FOREIGN KEY (household_id) REFERENCES households (household_id)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
-CREATE TABLE IF NOT EXISTS family_members (
-  family_id      INT UNSIGNED NOT NULL,
-  resident_id    INT UNSIGNED NOT NULL,
-  relationship   VARCHAR(40)  NOT NULL,
-  effective_from DATE         NOT NULL,
-  effective_to   DATE         NULL,
-  PRIMARY KEY (family_id, resident_id, effective_from),
-  CONSTRAINT fk_fm_family   FOREIGN KEY (family_id)   REFERENCES families (family_id) ON DELETE CASCADE,
-  CONSTRAINT fk_fm_resident FOREIGN KEY (resident_id) REFERENCES residents (resident_id)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+-- 5. Households, families, dwellings, occupancy: in bims_schema_part2.sql
 
 -- ------------------------------------------------------------
--- 6. Properties & businesses
+-- 6. Businesses
 -- ------------------------------------------------------------
-CREATE TABLE IF NOT EXISTS properties (
-  property_id   INT UNSIGNED NOT NULL AUTO_INCREMENT,
-  property_ref  CHAR(14)     NOT NULL,
-  owner_resident_id INT UNSIGNED NULL,
-  kind          ENUM('land','building','machinery','other') NOT NULL DEFAULT 'land',
-  classification VARCHAR(60) NULL,
-  location_desc VARCHAR(200) NULL,
-  purok_code    VARCHAR(8)   NULL,
-  area_sqm      DECIMAL(12,2) NULL,
-  assessed_value DECIMAL(14,2) NULL,
-  revision      INT UNSIGNED NOT NULL DEFAULT 1,
-  created_at    TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  updated_at    TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-  is_deleted    TINYINT(1)   NOT NULL DEFAULT 0,
-  PRIMARY KEY (property_id),
-  UNIQUE KEY uq_properties_ref (property_ref),
-  CONSTRAINT fk_prop_owner FOREIGN KEY (owner_resident_id) REFERENCES residents (resident_id),
-  CONSTRAINT fk_prop_purok FOREIGN KEY (purok_code) REFERENCES puroks (purok_code)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
 CREATE TABLE IF NOT EXISTS businesses (
   business_id   INT UNSIGNED NOT NULL AUTO_INCREMENT,
   business_ref  CHAR(14)     NOT NULL,
@@ -308,27 +266,7 @@ CREATE TABLE IF NOT EXISTS businesses (
   CONSTRAINT fk_biz_purok FOREIGN KEY (purok_code) REFERENCES puroks (purok_code)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
--- ------------------------------------------------------------
--- 7. Life events
--- ------------------------------------------------------------
-CREATE TABLE IF NOT EXISTS life_events (
-  life_event_id  BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
-  subject_resident_id INT UNSIGNED NOT NULL,
-  event_type     ENUM('birth','marriage','death','separation','annulment','name_change') NOT NULL,
-  event_date     DATE        NOT NULL,
-  event_place    VARCHAR(160) NULL,
-  status         ENUM('recorded','verified','revised') NOT NULL DEFAULT 'recorded',
-  evidence_id    BIGINT UNSIGNED NULL,            -- FK added after evidence_files
-  recorded_by    INT UNSIGNED NULL,
-  outcome_note   VARCHAR(255) NULL,
-  revision       INT UNSIGNED NOT NULL DEFAULT 1,
-  created_at     TIMESTAMP   NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  updated_at     TIMESTAMP   NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-  PRIMARY KEY (life_event_id),
-  KEY idx_le_subject (subject_resident_id, event_type),
-  CONSTRAINT fk_le_subject FOREIGN KEY (subject_resident_id) REFERENCES residents (resident_id),
-  CONSTRAINT fk_le_recorder FOREIGN KEY (recorded_by) REFERENCES staff_accounts (staff_id)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+-- 7. Life events: in bims_schema_part2.sql
 
 -- ------------------------------------------------------------
 -- 8. Public submissions (registration / update intake, idempotent)

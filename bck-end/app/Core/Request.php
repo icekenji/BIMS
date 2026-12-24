@@ -65,6 +65,16 @@ final class Request
         return $this->json;
     }
 
+    /**
+     * The JSON body as objects, so an empty {} is not confused with [].
+     * An unreadable body gives an empty object.
+     */
+    public function jsonObject(): \stdClass
+    {
+        $decoded = json_decode(file_get_contents('php://input') ?: '');
+        return $decoded instanceof \stdClass ? $decoded : new \stdClass();
+    }
+
     public function input(string $key, mixed $default = null): mixed
     {
         return $this->json[$key] ?? $default;

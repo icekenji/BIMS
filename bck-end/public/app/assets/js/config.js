@@ -30,18 +30,11 @@ window.BIMS_CONFIG = {
     "PRK5", "PRK5A", "PRK5B", "PRK5C", "PRK5D", "PRK6",
     "PRK7", "PRK7A", "PRK7B", "PRK8", "PRK8A", "PRK9", "PRK10"
   ],
-  // Optional local additions to the shared prototype dropdowns. Keep canonical options for legacy reporting.
+  // Optional local additions to the shared dropdowns. Keep canonical options for legacy reporting.
   formChoices: { occupations: [], crops: [], livestock: [], poultry: [], aquaculture: [], tribes: [], annualIncomeRanges: [] },
-  // Demo-only address labels. Replace with approved local street/sitio names.
-  streets: ["Mabini St.", "Rizal St.", "Bonifacio St.", "Del Pilar St.", "Luna St.", "Magsaysay Ave.", "Quezon St.", "Aguinaldo St.", "National Highway", "Banana Road"],
-  sitios: ["Sitio A", "Sitio B", "Riverside", "Upper Zone"],
-  demo: {
-    householdCount: 46,
-    // Local fictional demonstrations only. Both switches remain off pending approval.
-    sensitiveIdentityCollection: false,
-    sensitiveIdentityAggregates: false,
-    dataLabel: "SAMPLE DATA — NOT OFFICIAL BARANGAY RECORDS"
-  }
+  // Voluntary questions about gender identity and orientation. Keep both off until the
+  // barangay has approved collecting them (sensitive personal information, RA 10173).
+  identity: { collect: false, report: false }
 };
 
 // Presentation and import aliases share the configured codes.

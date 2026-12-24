@@ -47,14 +47,14 @@
       const doc=X.can('doc-view')&&control&&D.documents.find(row=>row.issued&&
         (row.issuance?.control||row.ref)===control&&canAccess(row,false,state));
       m.$('[data-manual-result]').innerHTML=doc?H.kv([['Control number',control],['Type',doc.type],['Issued',doc.issued],
-        ['Validity',F.validity(doc,today())],['Record scope',doc.issuance?'Fictional simulated issuance':'Legacy issuance history']]):
+        ['Validity',F.validity(doc,today())],['Record scope',doc.issuance?'Issued in this system':'Legacy issuance history']]):
         '<p>No accessible issued document matched that control number.</p>';
     };
   }
 
   const labels={start:'Start review',resume:'Resume review',approve:'Approve request',correction:'Request correction',
     hold:'Await requirements',reject:'Reject request',cancel:'Cancel request',prepare:'Start preparing',
-    'save-draft':'Save prepared document',issue:'Record simulated issuance',ready:'Mark ready for pickup',
+    'save-draft':'Save prepared document',issue:'Issue document',ready:'Mark ready for pickup',
     pay:'Record payment',exempt:'Record exemption',claim:'Verify claimant',release:'Release document',
     reprint:'Record authorized reprint',void:'Void document',revoke:'Revoke document','office-correction':'Return office-assisted correction to review'};
   const alert='<p class="workflow-issue" role="alert" data-issue></p>';
@@ -165,7 +165,7 @@
     if(action==='correction')return [reason,instructions,
       ...[...type.allowedFields,...W.documentRequirementRows(doc,type).map(({rule})=>rule.id)]
         .map(key=>parameter('scope_'+key,F.intakeFields[key]||type.requirements.find(rule=>rule.id===key)?.label,'check'))];
-    if(action==='issue')return [parameter('signed','Confirm simulated authorized signing','check')];
+    if(action==='issue')return [parameter('signed','The authorized signatory has signed this document','check')];
     if(action==='ready')return [parameter('pickupDate','Ready from','date'),parameter('notice','Private pickup instructions','textarea')];
     if(action==='pay')return [parameter('amount','Amount paid','number'),parameter('receipt','Official receipt reference'),
       parameter('date','Payment date','date'),parameter('reason','Reason if correcting a prior payment','textarea')];
@@ -212,39 +212,39 @@
         W.changeDocumentRequest(doc.id,action,input,doc.revision||0);
         const next=reload(doc.id);
         m.close();X.toast('Document action recorded',labels[action]);
-        if(action==='reprint')viewSample(next,{close(){}},true);
+        if(action==='reprint')viewDocument(next,{close(){}},true);
         else view(next);
       }catch(error){H.issue(m.el,error);}
       finally{button.disabled=false;}
     };
   }
-  function viewSample(doc,parent,reprint=false){
+  function viewDocument(doc,parent,reprint=false){
     if(!canAccess(doc)||!X.can('doc-view'))return;
     parent.close();
     const resident=U.byId[doc.resident];
-    const m=X.modal({title:reprint?'Authorized sample reprint':'Prepared sample document',size:'lg',
+    const m=X.modal({title:reprint?'Authorized reprint':doc.issuance?'Issued document':'Prepared document',size:'lg',
       body:X.certificate(doc,resident)+alert,foot:'<button class="btn" id="return-request">Return to request</button>'+
-      (canSampleOutput(doc,'doc-print',reprint)?'<button class="btn" id="print-sample">Print Sample</button>':'')+
-      (canSampleOutput(doc,'doc-pdf',reprint)?'<button class="btn primary" id="download-sample">Download Sample PDF</button>':'')});
-    H.prepareRecordPreview(m,'Formal sample document');
-    const print=m.$('#print-sample'),pdf=m.$('#download-sample');
+      (canOutput(doc,'doc-print',reprint)?'<button class="btn" id="print-document">Print</button>':'')+
+      (canOutput(doc,'doc-pdf',reprint)?'<button class="btn primary" id="download-document">Download PDF</button>':'')});
+    H.prepareRecordPreview(m,'Prepared document');
+    const print=m.$('#print-document'),pdf=m.$('#download-document');
     const disableOutputs=disabled=>{for(const control of [print,pdf])if(control)control.disabled=disabled;};
     m.$('#return-request').onclick=()=>{m.close();view(reload(doc.id));};
     print?.addEventListener('click',()=>{
       try{
-        if(!canSampleOutput(doc,'doc-print',reprint))return;
-        H.printPrintable(X.documentSampleRecord(doc,resident,'doc-print',reprint),()=>canSampleOutput(doc,'doc-print',reprint));
+        if(!canOutput(doc,'doc-print',reprint))return;
+        H.printPrintable(X.documentRecord(doc,resident,'doc-print',reprint),()=>canOutput(doc,'doc-print',reprint));
         if(reprint)disableOutputs(true);
       }catch(error){H.issue(m.el,error);}
     });
     pdf?.addEventListener('click',async()=>{
-      if(!canSampleOutput(doc,'doc-pdf',reprint))return;
+      if(!canOutput(doc,'doc-pdf',reprint))return;
       if(reprint&&print)print.disabled=true;
       const finished=await X.downloadDocPdf(doc,resident,pdf,{reprint});
       if(reprint)disableOutputs(finished);
     });
   }
-  function canSampleOutput(doc,grant,reprint){
+  function canOutput(doc,grant,reprint){
     const state=W.read();
     const current=state.documents[doc.id]||D.documents.find(row=>row.id===doc.id);
     return Boolean(current&&(current.revision||0)===(doc.revision||0)&&canAccess(current,true)&&X.can(grant)&&
@@ -286,21 +286,21 @@
         (type&&X.can('doc-review')?actionButton('Verify Information','verify'):'')+
         (actions.length?actionButton('Make a Decision','decision'):'')+
         (X.can('doc-view')&&(doc.draft||doc.issuance||!doc.typeId&&['Approved','Preparing Document','Ready for Pickup','Released'].includes(doc.status))?
-          actionButton(doc.issuance?'View issued sample':doc.draft?'View prepared document':'View unissued copy','sample'):'')});
+          actionButton(doc.issuance?'View issued document':doc.draft?'View prepared document':'View unissued copy','open'):'')});
     H.prepareRecordPreview(m,'Document request record');
     m.$('[data-doc-action=verify]')?.addEventListener('click',()=>verification(doc,type,m));
     m.$('[data-doc-action=decision]')?.addEventListener('click',()=>perform(doc,type,actions,m));
-    m.$('[data-doc-action=sample]')?.addEventListener('click',()=>viewSample(doc,m));
+    m.$('[data-doc-action=open]')?.addEventListener('click',()=>viewDocument(doc,m));
   }
   function configurations(){
     if(!X.can('doc-configure'))return;
     const table=F.catalog(W.read());
     const m=X.modal({title:'Document configurations',size:'lg',body:'<div class="workflow-stack">'+
-      '<p class="notice gold">These versions describe fictional policies. Existing requests keep their original configuration.</p>'+
+      '<p class="notice gold">Printed documents are marked DRAFT until their policy approval status is “Approved policy recorded”. Requests already made keep the configuration they were made with.</p>'+
       table.map(type=>room(type.name,H.kv([['Version',type.version],['Availability',type.active?'Active':'Inactive'],
-        ['Channels',type.channels.join(', ')],['Last change',formatDate(type.changedAt)],['Changed by',type.changedBy]])+
+        ['Channels',type.channels.join(', ')],['Policy approval',type.approvalStatus||'Provisional'],['Fee',F.feeLabel(type.fee)],['Last change',formatDate(type.changedAt)],['Changed by',type.changedBy]])+
         '<button class="btn" data-config-edit="'+X.esc(type.id)+'">Edit configuration</button>')).join('')+'</div>',
-      foot:'<button class="btn" data-close>Close</button><button class="btn primary" id="add-document-type">Add provisional type</button>'});
+      foot:'<button class="btn" data-close>Close</button><button class="btn primary" id="add-document-type">Add document type</button>'});
     m.$('#add-document-type').onclick=()=>{m.close();editConfiguration(null);};
     for(const button of m.$$('[data-config-edit]'))button.onclick=()=>{
       m.close();editConfiguration(table.find(type=>type.id===button.dataset.configEdit));
@@ -312,12 +312,12 @@
     const definitions=[...(!existing?[parameter('id','Stable identifier, for example residency-copy')]:[]),
       parameter('name','Display name'),parameter('description','Description','textarea'),
       parameter('eligibility','Eligibility','select',F.eligibility),parameter('approval','Approval permission','select',F.approvedRoutes),
-      parameter('fee','Sample fee','number'),parameter('exemptions','Provisional exemptions, one per line','textarea'),
-      parameter('validityDays','Validity in days, leave blank when unconfigured','number'),parameter('prefix','Sample control number prefix'),
+      parameter('fee','Fee (PHP)','number'),parameter('exemptions','Exemptions, one per line','textarea'),
+      parameter('validityDays','Validity in days, leave blank when unconfigured','number'),parameter('prefix','Control number prefix'),
       parameter('policySource','Policy source or reference'),parameter('effectiveDate','Effective date (Philippine time)','date'),
       parameter('approvalStatus','Policy approval status','select',['Provisional','Approved policy recorded']),
       parameter('processing','Processing instructions','textarea'),parameter('pickup','Pickup instructions','textarea'),
-      parameter('templateText','Sample template wording','textarea'),parameter('signatory','Sample signatory designation'),
+      parameter('templateText','Document wording','textarea'),parameter('signatory','Signatory name and position'),
       parameter('online','Available online','check'),parameter('walkIn','Available for walk-in','check'),parameter('active','Active','check'),
       parameter('reason','Reason for this version','textarea')];
     const state=W.read(),versions=existing?F.versions(state,existing.id):[];
@@ -409,7 +409,7 @@
       const person=U.byId[H.chosen(m.$('[name=resident]').value)];
       const draft=person&&X.canIdentifyResident(person)?{...W.fromRecord(person),subject:person}:{};
       target.innerHTML=F.intakeMarkup(type,draft)+'<label class="check"><input type="checkbox" name="attested">'+
-        '<span>I checked that the requester agrees to submit this fictional request for review.</span></label>';
+        '<span>I checked that the requester agrees to submit this request for review.</span></label>';
       capture=F.bindIntake(target,type,draft);
       m.$('#save').disabled=false;
       X.paint();

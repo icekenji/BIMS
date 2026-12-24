@@ -63,7 +63,7 @@
     canMonitorDocuments && { i: "file-clock", t: `${pendDocs} document requests in queue`, href: canReportDocuments?"reports.html?section=svc":"documents.html", tone: "blue" },
     X.can("life-events") && { i: "calendar-heart", t: `${D.lifeEvents.filter((e) => ["Submitted", "Under Review"].includes(e.status)).length} life-event updates to review`, href: "life-events.html", tone: "blue" },
     
-    X.can("system") && { i: "server-cog", t: "Backend services are not connected", href: "system.html", tone: "red" },
+    X.can("system") && { i: "server-cog", t: "System status and backups", href: "system.html", tone: "blue" },
     X.can("census") && { i: "map-pin", t: `Census: ${localVisits.filter(v=>v.status==="Pending Review").length} entries awaiting review`, href: "census.html", tone: "green" },
   ].filter(Boolean);
 

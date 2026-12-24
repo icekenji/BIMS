@@ -7,7 +7,7 @@
   const householdFields=new Set(['hhRole','hhHead','relation']);
   const name=values=>[values?.first,values?.middle,values?.last,values?.suffix].filter(Boolean).join(' ');
   const presence=provided=>provided?'Provided':missing;
-  const identityAttachment=document=>document?.type==='Identity evidence (sample)'||W.supportingExamples.Identity.includes(document?.type);
+  const identityAttachment=document=>document?.type==='Other identity document'||W.supportingExamples.Identity.includes(document?.type);
   const applicable=(field,values,fields)=>W.fieldActive(field,values,fields);
   const individualField=(field,profile=false)=>W.canField(field)&&!identifiers.has(field.n)&&
     (!contacts.has(field.n)||X.can('residents'))&&(!profile||!householdFields.has(field.n)||X.can('households'))&&
@@ -276,8 +276,7 @@
           fieldBlocks(scopedGroups.map(([heading,fields])=>[heading,fields.filter(field=>revision.changed.includes(field.n))]),
             {...values,...revision.values},individualField,{...groupOptions,prefix:prefix+'Corrected · '+H.recordDate(revision.at)+' · '})):[]),
         ...(evidence.length?[{title:prefix+'Supporting document summaries',fields:evidence.map(({document})=>[
-          document.type,(document.sample==='none'?'Declaration saved without a file · ':
-            document.sample==='missing'?'Attachment unavailable · ':'')+(document.status||'Pending verification')
+          document.type,(document.file?'':'Declaration saved without a file · ')+(document.status||'Pending verification')
         ])}]:[])
       ];
     });

@@ -254,7 +254,7 @@
       picker.close();
       formDialog(account?'Edit enumerator':'Add enumerator','<div class="grid-form">'+H.fields([
         {n:'name',l:'Exact full name',req:1},
-        ...(!account?[{n:'email',l:'Fictional staff email',t:'email',req:1}]:[]),
+        ...(!account?[{n:'email',l:'Staff email',t:'email',req:1}]:[]),
         {n:'enabled',l:'Allow Census assignment',t:'check'}
       ],{name:account?.name,enabled:account?.enumeratorEnabled!==false})+'</div>','Save enumerator',values=>{
         W.saveEnumerator({id:account?.id,...values},expectedAccount);

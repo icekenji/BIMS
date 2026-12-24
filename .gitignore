@@ -3,3 +3,8 @@ bck-end/storage/uploads/*
 !bck-end/storage/uploads/.htaccess
 bck-end/storage/logs/*
 !bck-end/storage/logs/.htaccess
+bck-end/storage/backups/*
+bck-end/storage/cache/
+!bck-end/storage/backups/.htaccess
+# Archive of the whole folder, including .env and backups
+bims.zip

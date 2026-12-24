@@ -82,16 +82,171 @@ bck-end/
 4. Router dispatches to a controller. Controllers call Security services, which call `Database` (PDO prepared statements only).
 5. Every state change writes a `request_status_history` and/or `audit_log` row.
 
-**Demo database integration**
+**Shared staff data**
 
-- Staff frontend modules save their complete workflow state to `workspace_state`.
-- Public registration and document request pages save their workflow state to
-  `public_workspace_state`.
-- Resident creation/update uses the resident API directly.
-- Public document requests and evidence uploads use dedicated API endpoints.
-- This state bridge is intentionally demo-only. A production deployment should
-  normalize writes into the domain tables instead of storing the complete
-  frontend state as JSON.
+- All staff pages work on one set of records in `shared_records` (one row per
+  item), through `GET /api/shared/state` and `POST /api/shared/changes`.
+  `app/Models/SharedState.php` lists the collections and who may read or write
+  each one; the browser's own checks are only for convenience.
+- A save names the revision it started from. If someone else saved first, the
+  server refuses it and the page repeats the action on the newest data.
+- Restricted answers (health, disability, religion, income, ID numbers ...) are
+  encrypted by `FieldVault` with a key from `APP_KEY`, and opened only for staff
+  holding `resident.view_sensitive` / `resident.view_health`.
+  **Losing `APP_KEY` makes them unreadable: back it up with the database.**
+- Saving a resident record also updates the `residents` table.
+- Residents' registrations and document requests enter through
+  `/api/public/registrations` and `/api/public/documents`. They can only add a
+  pending submission, check its status, and answer a correction
+  request after giving the PIN.
+- Staff accounts are managed on the Users & Permissions page (`/api/staff`,
+  rules in `app/Models/User.php`). Passwords given to staff are temporary and
+  must be replaced at the first sign-in. `scripts/create_staff.php` does the
+  same from the command line.
+**Files from residents**
+
+- Registrations and document requests can carry JPG, PNG or PDF files. They are
+  stored in `storage/uploads` with an `evidence_files` row (`EvidenceFile`), and
+  the shared record keeps only the name, type, size and file number.
+- Registration files are opened through `/api/submissions/{id}/files/{document}`
+  by staff who may decide on submissions. Every opening is logged. Saves that
+  add, swap or remove a resident's file are refused.
+- Limits per registration: 15 files, 12 MB together, 5 MB per PDF. Pictures are
+  made smaller in the browser, which also removes location data.
+
+**Minors**
+
+- `MinorGuard` keeps minors and people of unknown age unidentifiable for staff
+  without `resident.view_minors`, in every list, record, document and file. They
+  receive purok, sex, birth year and status only, which keeps reports right.
+- Residents are added and changed only through `SharedState`; `/api/residents`
+  is read only.
+- `RecordRules` checks every staff save as a whole before it is kept: who may
+  approve what, households, life events, Census and merges. It mirrors the rules
+  in `resident-workflow.js`; change both together.
+- `RecordTables` then copies households, families, dwellings, life events, merges
+  and the Census into their own tables, in the same save. The database checks the
+  links there. `php scripts/check_record_tables.php` compares both copies.
+- `NameGuard` gives accounts that only read reports (Officials) what the reports
+  count, without names, contacts, addresses or birth dates.
+
+**Two-step sign-in**
+
+- After the password, staff give a code from an authenticator app (`TwoStep`).
+  Until then a session has no permissions. The browser is then trusted for
+  `TWO_STEP_HOURS` (12).
+- New backup codes: Settings, Backup codes. A restore keeps the codes, phone and
+  password of the person who restores; others get back those of the backup.
+- Lost phone: a backup code, or Reset two-step on the Users page. If the last
+  super administrator is locked out: `php scripts/reset_two_step.php admin`.
+- The computer and the phones need the right time; one step (30 s) off is accepted.
+
+**Excel form for imports**
+
+- `public/app/BIMS-Import-Template.xlsx`, linked on the Record Migration page. After
+  changing the puroks or the accepted answers: `php scripts/make_import_template.php`.
+
+**Undoing an import**
+
+- Undo import on the Record Migration page takes back one file (`ImportUndo`): open
+  and linked rows are closed, and residents it created are archived if nobody
+  changed or used them since. Other rows stay, with the reason. Nothing is erased.
+
+**Virus scan of uploads**
+
+- Every uploaded file is checked before it is kept (`VirusScan`): by Windows
+  Defender on Windows, by ClamAV on Linux (`apt install clamav-daemon`, then
+  `VIRUS_SCAN=clamav` in `.env`). If the scanner does not work, files are refused.
+- Check it: `php scripts/check_virus_scan.php --virus` uses a harmless test file.
+
+**Speed**
+
+- The two large answers of a page are kept in `storage/cache`, encrypted, until
+  something is saved (`AnswerCache`). The folder can be emptied at any time.
+- A page gets the residents and shared records in two compressed requests, and
+  copies only the collections it uses (`lazyCopy` in `bims-live.js`).
+- For thousands of residents PHP needs `memory_limit` 256M or more. Turn on
+  Apache's `deflate` and `filter` modules so that scripts are compressed too.
+
+**Audit log and system status on screen**
+
+- Audit Logs shows the protected `audit_log` (`AuditView`), and can verify that
+  no entry was changed. Reasons that may be about residents are shown only to
+  readers who may also see minors.
+- A failed sign-in keeps the typed username only if that account exists, because
+  people sometimes type a password there.
+- System Status shows live checks from `SystemStatus`: database version, backups,
+  errors, disk space and security settings. Add new checks there.
+
+**Errors**
+
+- Every server error is written to `storage/logs/bims-YYYY-MM.log` without
+  submitted values. The page shows a reference that finds the entry.
+
+**Backups**
+
+- `php scripts/backup.php` saves the database and uploaded files as one
+  encrypted ZIP in `storage/backups`, checks it, and copies it to
+  `BACKUP_COPY_DIR`. The System Status page has a Back up now button and the
+  choice of automatic backups. For those, run `scripts/install_backup_task.ps1`
+  once on the server (cron on Linux; see that file).
+  `storage/backups/status.json` shows the last success and failure.
+- A super administrator can restore a backup on the System Status page
+  (`app/Backup/Restore.php`). It runs `restore_backup.php`, closes the site
+  meanwhile, updates an older database, and goes back if a step fails.
+- `php scripts/restore_backup.php --check` proves the newest backup restores,
+  in a temporary database. Do this every month.
+- **The password of every backup is `APP_KEY`**, which is deliberately not in
+  the backup. Keep a copy of it away from this computer.
+- After losing the computer: install XAMPP and this folder, copy `.env.example`
+  to `.env`, put the original `APP_KEY` in it, start MySQL, then run
+  `php scripts/restore_backup.php --replace <file>`.
+
+**Changing the database**
+
+- Never edit an applied file in `database/migrations`. Add a new file named after
+  the next version, make the same change in the two schema files, and update
+  `docs/database-diagram.md`.
+- `php scripts/migrate.php` shows what is waiting; `--apply` makes a backup and
+  applies it. It stops if an applied file was edited (SHA-256, line endings ignored).
+- A migration that stops halfway may leave part of its change: restore the backup.
+
+**Database accounts**
+
+- `php scripts/setup_database_users.php` creates `bims_app` for the website and
+  `bims_maintenance` for the migration, backup and restore scripts, and saves both
+  in `.env`. Rules: `app/Core/DatabaseUsers.php`.
+- `bims_app` cannot change the structure, and can add to the logs but not edit or
+  erase them. Code that needs to delete rows from another table needs a rule there.
+
+**No outside websites**
+
+- Fonts, icons, charts and the PDF tool are in `public/app/assets/fonts` and
+  `assets/vendor`, with their licenses. Pages must not load anything from other
+  sites, so they work without the internet.
+
+**Official documents**
+
+- Printed documents are marked DRAFT until their type is saved with the policy
+  approval status "Approved policy recorded" (Documents → Document
+  configurations). Requests keep the configuration they were made with.
+
+**Outside the web root**
+
+- `docs/` has the frontend's own notes; `dev/` has the old API console, the
+  test sign-in page and scripts of pages that are no longer used. Neither may be moved into `public/`.
+
+**Blotter**
+
+- Kept in its own tables and API (`/api/blotter`), apart from the shared staff
+  data, because every page loads that. Rules: `app/Models/BlotterCase.php`.
+- Names, contacts, statements and notes are encrypted. Opening or printing a
+  case is written to the audit log.
+- Staff see only the cases they recorded or were assigned; `blotter.view` opens
+  all ordinary cases. Cases of violence against women or children, child
+  protection cases and cases involving minors need `blotter.confidential`; the
+  first two cannot be mediated.
+- Never shown on resident profiles and never used for clearances.
 
 **Namespaces** (autoloader, hand-rolled — no Composer dependency, so a bare LAMP host works out of the box):
 
@@ -100,6 +255,8 @@ bck-end/
 ---
 
 ## 3. Data model
+
+Diagram, and which tables are really in use: `docs/database-diagram.md`.
 
 Two import files, in order, into a database named `bims`:
 
@@ -113,7 +270,7 @@ RBAC (`roles`, `permissions`, `role_permissions`), `staff_accounts`,
 **Part 2 (`bims_schema_part2.sql`)** — `evidence_files`,
 `evidence_access_log`, `census_cycles`, `census_records`, `migration_batches`,
 `migration_rows`, `document_types`, `document_requirements`,
-`document_requests`, `request_status_history`, `request_credentials`,
+`document_requests`, `request_status_history`,
 `access_attempts`, `audit_log`, plus the roles/permissions/grants seed and the
 **inactive bootstrap admin**.
 
@@ -127,9 +284,8 @@ RBAC (`roles`, `permissions`, `role_permissions`), `staff_accounts`,
 **Key invariants**
 
 - `residents_sensitive` holds the sensitive PII (national ID, health records, etc.) in a table **separate** from `residents`. Staff without `resident.view_sensitive` can never query it; a view is audit-logged with the actor's hashed IP.
-- `document_requests.request_ref` — 24 hex chars (~128 bits), server-issued. Public lookups (residents checking a document) use this and are rate-limited; sequential guessing is infeasible.
-- `document_requests.control_number` — sequential, human-readable, **only** issued when `releaseGates()` passes (approved + payment cleared + active credential + all evidence verified). It is the durable public ID for physical pickup.
-- `document_requests.revision` — optimistic lock. `transition()` and `issue()` re-check the revision; a concurrent edit surfaces as HTTP 409, not silent overwrite.
+- **Document requests** — one record each, in the shared `documents` collection, for online and walk-in requests alike. `app/Models/DocumentRecord.php` checks every step: who may take it, from which status, what it may change, verified requirements, full payment or exemption before release, and the next control number (`BC-2026-000001`, per type and year).
+- `document_requests`, `request_status_history` and `evidence_files` — kept up to date from that record in the same transaction, for queries and unique control numbers. Never write to them directly.
 - `audit_log` — append-only hash chain (§4.6).
 - `staff_accounts.must_rotate` — when `1`, the session is server-side restricted to `staff.password.rotate` and `logout` only.
 
@@ -145,6 +301,7 @@ Each item: **what to verify** and **where**. Tick during review.
 
 ### 4.2 Rate limiting / brute-force
 - [ ] Login failures recorded per **HMAC-hash of the client IP** (never the raw IP stored) in `login_attempts` / `access_attempts`. → `app/Security/RateLimiter.php::hashIp`
+- [ ] Failures count per account **and** address; an account is never locked by failed guesses, so nobody can shut out its owner. The database clock measures the window.
 - [ ] Thresholds from env: `AUTH_MAX_ATTEMPTS` (default 5) within `AUTH_LOCKOUT_MINUTES` (default 15) → HTTP 429 with a real `Retry-After` integer. → `AuthController::login`
 - [ ] Public request-status lookups throttled separately (`RateLimiter::accessBlocked`, 10-min window). → `DocumentRequestController::publicStatus`
 
@@ -158,12 +315,13 @@ Each item: **what to verify** and **where**. Tick during review.
 - [ ] Sensitive fields served **only** when the staff session carries `resident.view_sensitive`; the view is audit-logged with the actor's hashed IP. → `ResidentController::show`
 - [ ] Public endpoints (`document_types`, request status) never include PII.
 
-### 4.5 Document credentials
-- [ ] `request_credentials` are versioned; `issue()` revokes the prior version and re-checks the release gate inside the transaction. → `DocumentRequest::issue`
-- [ ] No control number is minted until every gate passes; `GATES_OPEN` maps to 422, never a partial issue.
+### 4.5 Document requests
+- [ ] Every step goes through `DocumentRecord::checkAction`; a refused step changes nothing.
+- [ ] A control number is issued once, inside the same transaction, after approval and issuance requirements are verified.
+- [ ] Tracking PINs exist only as hashes (`shared_records.secret_hash`); resetting one ends earlier private sessions.
 
 ### 4.6 Audit integrity
-- [ ] `audit_log` rows are hash-chained: `row_hash = SHA256(prev_hash ‖ canonical_payload)`; `prev_hash` points at the prior row. Any edit/insert/delete of a past row breaks the chain.
+- [ ] `audit_log` rows are hash-chained with a key derived from `APP_KEY`, covering every column including the actor and the time. Any edit/insert/delete breaks the chain, and `settings('audit.chain_head')` reveals removal of the newest rows. **Changing `APP_KEY` makes existing rows unverifiable: back it up.** Rows with `hash_version = 1` predate 1.1.0 and do not protect actor or time.
 - [ ] Verify with `php scripts/verify_audit_chain.php` (exit 0 = intact), or `GET /api/health?deep=1` (admin only). → `AuditLog::verify`, `HealthController::status`
 - [ ] Corrections are new rows (`decision='reversal'`), never in-place edits.
 
@@ -195,6 +353,8 @@ Each item: **what to verify** and **where**. Tick during review.
 3. Import, **in order**, into `bims`:
    - `database/bims_schema.sql`
    - `database/bims_schema_part2.sql`
+   Upgrading an existing database? Do not import them again. Finish step 5,
+   then run `php scripts/migrate.php --apply`.
 4. Point Apache's document root (or a vhost) at `bck-end/public`.
 5. Copy the config and set the key:
    ```
@@ -204,9 +364,15 @@ Each item: **what to verify** and **where**. Tick during review.
    ```
    XAMPP defaults: `DB_HOST=127.0.0.1`, `DB_USER=root`, `DB_PASS=` (empty).
    `SESSION_SECURE_COOKIES=false` is correct for the local demo (no TLS yet).
+   Then record the migration checksums, and give the website its own limited
+   database account:
+   ```
+   php scripts/migrate.php --apply
+   php scripts/setup_database_users.php
+   ```
 6. Activate the admin account (replaces the inactive placeholder):
    ```
-   php scripts/create_admin.php admin "A strong password"
+   php scripts/create_admin.php admin
    ```
    Log in at `/api/auth/login`; the account's `must_rotate` is cleared by the script,
    so it is immediately usable.
@@ -227,7 +393,7 @@ Each item: **what to verify** and **where**. Tick during review.
 4. Configure `.env` (or your secrets manager / real environment variables,
    which override the file) with the cloud DSN. Set:
    - `SESSION_SECURE_COOKIES=true`
-   - `APP_ENV=production`, `APP_DEBUG=false`
+   - `APP_ENV=production`
    - a fresh `APP_KEY`
 5. Terminate TLS in front of Apache; HSTS is then sent by `SecurityHeaders`.
 6. Re-verify: `php scripts/verify_audit_chain.php` against the production DB,
@@ -263,6 +429,8 @@ Each item: **what to verify** and **where**. Tick during review.
 ## 7. Verification checklist (run at every change)
 
 - [ ] `php -l` on every file you touched.
+- [ ] `powershell -ExecutionPolicy Bypass -File tests\run.ps1` â†’ 0 failed. It uses its own
+      temporary database, never the real one.
 - [ ] `GET /api/health` → 200 (DB liveness).
 - [ ] `GET /api/health?deep=1` → 200 (audit chain intact).
 - [ ] `php scripts/verify_audit_chain.php` → exit 0.

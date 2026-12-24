@@ -248,10 +248,7 @@ details[data-member][open]>.workflow-stack{margin-top:12px}
 .registration-member-review{border:1px solid var(--line);border-radius:var(--r);padding:12px;overflow-wrap:anywhere}
 .registration-member-review>summary{cursor:pointer;font-weight:600}
 .registration-member-review[open]>summary{margin-bottom:10px}
-.national-demo{border-top:1px solid var(--line);padding-top:12px;display:grid;gap:12px;min-width:0}
-.national-demo .input{width:100%;min-width:0}
-.national-demo [id$="id_status"]{grid-row:3;font-size:12.5px}
-.national-demo-preview img,#samplePreview img,[data-document-preview] img{display:block;width:min(100%,320px);height:auto;border-radius:var(--r)}
+[data-document-preview] img{display:block;width:min(100%,320px);height:auto;border-radius:var(--r)}
 .registration-member-review .form-section{min-width:0}
 .registration-member-review .form-section+.form-section{margin-top:12px}
 .registration-member-review summary{overflow-wrap:break-word}

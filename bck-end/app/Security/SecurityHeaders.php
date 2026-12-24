@@ -13,6 +13,7 @@ final class SecurityHeaders
 {
     public static function send(): void
     {
+        header_remove('X-Powered-By'); // names the PHP version
         // API cannot execute inline scripts; nothing legitimately needs them.
         header("Content-Security-Policy: default-src 'none'; frame-ancestors 'none'; form-action 'none'");
         header('X-Content-Type-Options: nosniff');

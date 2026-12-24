@@ -12,8 +12,7 @@ declare(strict_types=1);
  *    endpoints that log access.
  *  - Records SHA-256 for integrity/duplicate detection.
  *
- * NOTE (production): add antivirus scanning (ClamAV) at the hook marked
- * below before enabling uploads in the cloud phase.
+ *  - Lets VirusScan check the file before it is kept.
  */
 
 namespace Bims\Security;
@@ -75,7 +74,7 @@ final class FileGuard
             }
         }
 
-        // ANTIVIRUS HOOK (production): exec ClamAV here and reject on detection.
+        VirusScan::check($file['tmp_name']);
 
         // 5. Store outside web root with a random name — original name in DB only.
         $base = dirname(__DIR__, 2) . DIRECTORY_SEPARATOR . 'storage' . DIRECTORY_SEPARATOR . 'uploads';
@@ -145,6 +144,7 @@ final class FileGuard
                     throw new RuntimeException('File content does not match its type.');
                 }
             }
+            VirusScan::check($temp);
 
             $dir = $base . DIRECTORY_SEPARATOR . preg_replace('/[^a-z0-9_-]/i', '', $subdir);
             if (!is_dir($dir) && !mkdir($dir, 0770, true)) {

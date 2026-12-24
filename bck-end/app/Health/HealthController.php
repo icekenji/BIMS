@@ -24,6 +24,13 @@ use Bims\Models\AuditLog;
 
 final class HealthController
 {
+    /** GET /api/system/status — for the System Status page (audit.view_detail). */
+    public function system(Request $req): never
+    {
+        \Bims\Security\AuthManager::requirePermission('audit.view_detail');
+        Response::ok(['checks' => SystemStatus::checks(!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')]);
+    }
+
     /** GET /api/health — liveness + readiness. */
     public function status(Request $req, array $params = []): never
     {

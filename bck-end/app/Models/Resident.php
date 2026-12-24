@@ -1,17 +1,11 @@
 <?php
 declare(strict_types=1);
 /**
- * Resident — resident records data mapper (Bims\Models).
+ * Resident — the residents table (Bims\Models).
  *
- * Implements doc 02/03 semantics:
- *  - resident_ref is a permanent public ID (RES-######) — records are
- *    never renumbered; deletes are soft (is_deleted).
- *  - birth_date may be NULL (unknown age is allowed, doc 07).
- *  - Sensitive values never live in residents — they are written to
- *    residents_sensitive and only joined by holders of
- *    resident.view_sensitive / resident.view_health.
- *  - Optimistic locking via revision: updates must carry the revision
- *    they read; a mismatch is a 409, never a silent overwrite.
+ * The full record is kept in the shared "records" collection; this table has
+ * its main columns, for lists and for links from other tables. It is written
+ * only by syncRecord(), when SharedState saves a record.
  */
 
 namespace Bims\Models;
@@ -21,197 +15,95 @@ use RuntimeException;
 
 final class Resident
 {
-    /** Next public ref, e.g. RES-000123. */
-    public static function nextRef(): string
+    /** The row for a public ID, including archived ones. */
+    public static function findRow(string $ref): ?array
     {
-        $row = Database::one('SELECT COUNT(*) AS n FROM residents');
-        return 'RES-' . str_pad((string) (((int) ($row['n'] ?? 0)) + 1), 6, '0', STR_PAD_LEFT);
+        return Database::one('SELECT * FROM residents WHERE resident_ref = ? LIMIT 1', [$ref]);
     }
 
-    /** @return array|null row without verifier fields */
-    public static function findById(int $residentId): ?array
+    /** Status wording used by the pages for a residents row. */
+    public static function statusLabel(array $row): string
     {
-        return Database::one(
-            'SELECT * FROM residents WHERE resident_id = ? AND is_deleted = 0 LIMIT 1',
-            [$residentId]
-        );
+        return match (true) {
+            (bool) $row['is_deleted']               => 'Archived',
+            $row['record_status'] === 'transferred' => 'Transferred',
+            $row['record_status'] === 'deceased'    => 'Deceased',
+            $row['verification_status'] === 'verified' => 'Verified',
+            default                                 => 'Pending Verification',
+        };
     }
 
-    public static function findByRef(string $residentRef): ?array
+    /** The main columns as a shared record, for residents that do not have one yet. */
+    public static function asRecord(array $row): \stdClass
     {
-        $row = Database::one(
-            'SELECT * FROM residents WHERE resident_ref = ? AND is_deleted = 0 LIMIT 1',
-            [$residentRef]
-        );
-        return $row;
-    }
-
-    /**
-     * Create a resident record (resident.create).
-     * @param array $d validated fields from Validator::validated()
-     * @return int resident_id
-     */
-    public static function create(array $d, ?int $createdBy = null): int
-    {
-        $ref = self::nextRef();
-        $id = Database::insert(
-            'INSERT INTO residents
-               (resident_ref, last_name, first_name, middle_name, name_suffix, alias_name,
-                birth_date, birth_place, sex, civil_status, citizenship,
-                house_no, street, sitio, purok_code, mobile_number, email,
-                verification_status, record_status, revision, created_by)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                     ?, ?, ?, ?, ?, ?,
-                     ?, ?, 1, ?)',
-            [
-                $ref,
-                $d['last_name'],
-                $d['first_name'],
-                $d['middle_name'] ?? null,
-                $d['name_suffix'] ?? null,
-                $d['alias_name'] ?? null,
-                $d['birth_date'] ?? null,
-                $d['birth_place'] ?? null,
-                $d['sex'] ?? null,
-                $d['civil_status'] ?? null,
-                $d['citizenship'] ?? 'Filipino',
-                $d['house_no'] ?? null,
-                $d['street'] ?? null,
-                $d['sitio'] ?? null,
-                $d['purok_code'] ?? null,
-                $d['mobile_number'] ?? null,
-                $d['email'] ?? null,
-                'unverified',
-                'active',
-                $createdBy,
-            ]
-        );
-        AuditLog::record([
-            'action'      => 'resident.create',
-            'record_type' => 'resident',
-            'record_id'   => $id,
-            'change_detail' => ['ref' => $ref],
-            'outcome'     => 'success',
-        ], $createdBy);
-        return $id;
+        return (object) [
+            'id' => $row['resident_ref'], 'first' => $row['first_name'], 'middle' => $row['middle_name'] ?? '', 'last' => $row['last_name'],
+            'suffix' => $row['name_suffix'] ?? '', 'dob' => $row['birth_date'] ?? '', 'pob' => $row['birth_place'] ?? '',
+            'sex' => ['male' => 'Male', 'female' => 'Female', 'other' => 'Intersex'][$row['sex']] ?? '', 'civil' => ucfirst($row['civil_status'] ?? ''),
+            'citizenship' => $row['citizenship'], 'purok' => $row['purok_code'] ?? '', 'street' => $row['street'] ?? '', 'house' => $row['house_no'] ?? '',
+            'contact' => $row['mobile_number'] ?? '', 'email' => $row['email'] ?? '', 'status' => self::statusLabel($row), 'household' => '',
+            'barangay' => (string) (Database::one("SELECT setting_value FROM settings WHERE setting_key = 'barangay.name'")['setting_value'] ?? ''),
+        ];
     }
 
     /**
-     * Optimistic-lock update (resident.update).
-     * @param array $d fields to change
-     * @param int   $expectRevision the revision the caller read
-     * @throws RuntimeException CONFLICT on stale revision
+     * Mirror a shared resident record into the residents table. The shared
+     * record keeps the full answers; this table holds the main columns used
+     * for lists, documents and other tables' links.
+     * @param array|null $existing the current row, if any
      */
-    public static function update(int $residentId, array $d, int $expectRevision, ?int $actorStaffId = null): int
+    public static function syncRecord(string $ref, \stdClass $r, ?array $existing, int $staffId): void
     {
-        $row = Database::one(
-            'SELECT revision FROM residents WHERE resident_id = ? AND is_deleted = 0',
-            [$residentId]
-        );
-        if ($row === null) {
-            throw new RuntimeException('NOT_FOUND: Resident does not exist or is deleted.');
+        $text = static function (string $field, int $max) use ($r): ?string {
+            $value = $r->{$field} ?? null;
+            $value = is_scalar($value) ? trim((string) $value) : '';
+            return $value === '' ? null : mb_substr($value, 0, $max);
+        };
+        $birth = $text('dob', 10);
+        $parsed = $birth === null ? false : \DateTime::createFromFormat('!Y-m-d', $birth);
+        $purok = $text('purok', 8);
+        $civil = strtolower((string) $text('civil', 20));
+        $status = $text('status', 40);
+        $row = [
+            'last_name'           => $text('last', 80),
+            'first_name'          => $text('first', 80),
+            'middle_name'         => $text('middle', 80),
+            'name_suffix'         => $text('suffix', 16),
+            'birth_date'          => $parsed !== false && $parsed->format('Y-m-d') === $birth ? $birth : null,
+            'birth_place'         => $text('pob', 160),
+            'sex'                 => ['male' => 'male', 'female' => 'female', 'intersex' => 'other'][strtolower((string) $text('sex', 20))] ?? null,
+            'civil_status'        => in_array($civil, ['single', 'married', 'widowed', 'separated', 'annulled', 'other'], true) ? $civil : null,
+            'citizenship'         => $text('citizenship', 60) ?? 'Filipino',
+            'house_no'            => $text('house', 40),
+            'street'              => $text('street', 120),
+            'purok_code'          => $purok !== null && Database::one('SELECT 1 FROM puroks WHERE purok_code = ?', [$purok]) !== null ? $purok : null,
+            'mobile_number'       => $text('contact', 24),
+            'email'               => $text('email', 190),
+            'verification_status' => $status === 'Verified' || ($r->verificationStatus ?? '') === 'Verified' ? 'verified' : 'pending',
+            'record_status'       => ['Transferred' => 'transferred', 'Deceased' => 'deceased'][$status] ?? 'active',
+            'is_deleted'          => $status === 'Archived' ? 1 : 0,
+        ];
+        if ($row['last_name'] === null || $row['first_name'] === null) {
+            throw new RuntimeException('VALIDATION: A resident record needs a first and last name.');
         }
-        if ((int) $row['revision'] !== $expectRevision) {
-            throw new RuntimeException(
-                'CONFLICT: Record was modified by another user; reload and retry.'
+        if ($existing === null) {
+            $row += ['resident_ref' => $ref, 'created_by' => $staffId];
+            Database::run(
+                'INSERT INTO residents (' . implode(', ', array_keys($row)) . ') VALUES (' . rtrim(str_repeat('?, ', count($row)), ', ') . ')',
+                array_values($row)
+            );
+        } else {
+            Database::run(
+                'UPDATE residents SET ' . implode(', ', array_map(static fn (string $c): string => $c . ' = ?', array_keys($row)))
+                    . ', revision = revision + 1 WHERE resident_id = ?',
+                [...array_values($row), $existing['resident_id']]
             );
         }
-
-        $newRevision = $expectRevision + 1;
-        $sets = [];
-        $params = [];
-        $allowed = [
-            'last_name' => 0, 'first_name' => 0, 'middle_name' => 0, 'name_suffix' => 0,
-            'alias_name' => 0, 'birth_date' => 0, 'birth_place' => 0, 'sex' => 0,
-            'civil_status' => 0, 'citizenship' => 0, 'house_no' => 0, 'street' => 0,
-            'sitio' => 0, 'purok_code' => 0, 'mobile_number' => 0, 'email' => 0,
-            'verification_status' => 0, 'record_status' => 0,
-        ];
-        foreach ($allowed as $col => $void) {
-            if (array_key_exists($col, $d)) {
-                $sets[] = $col . ' = ?';
-                $params[] = $d[$col];
-            }
-        }
-        if ($sets === []) {
-            return $newRevision; // nothing to do
-        }
-        $sets[] = 'revision = ?';
-        $params[] = $newRevision;
-        $params[] = $residentId;
-        $params[] = $expectRevision; // WHERE guard — fails on race
-
-        $stmt = Database::run(
-            'UPDATE residents SET ' . implode(', ', $sets)
-            . ' WHERE resident_id = ? AND revision = ?',
-            $params
-        );
-        if ($stmt->rowCount() !== 1) {
-            throw new RuntimeException('CONFLICT: Record was modified by another user; reload and retry.');
-        }
-
         AuditLog::record([
-            'action'      => 'resident.update',
+            'action'      => $existing === null ? 'resident.create' : 'resident.update',
             'record_type' => 'resident',
-            'record_id'   => $residentId,
-            'change_detail' => array_map(static fn ($v) => is_string($v) && strlen($v) > 120 ? mb_substr($v, 0, 120) . '…' : $v, $d),
-            'outcome'     => 'success',
-        ], $actorStaffId);
-
-        return $newRevision;
-    }
-
-    /** Soft delete (resident.delete); ref is never reused. */
-    public static function markDeleted(int $residentId, int $expectRevision, ?int $actorStaffId = null): void
-    {
-        Database::run(
-            'UPDATE residents SET is_deleted = 1, record_status = "transferred", revision = revision + 1
-             WHERE resident_id = ? AND revision = ?',
-            [$residentId, $expectRevision]
-        );
-        AuditLog::record([
-            'action'      => 'resident.delete',
-            'record_type' => 'resident',
-            'record_id'   => $residentId,
-            'decision'    => 'soft-delete',
-            'outcome'     => 'success',
-        ], $actorStaffId);
-    }
-
-    /**
-     * Sensitive field write (resident.view_sensitive required). Values are
-     * stored ONLY in residents_sensitive — never on the public table.
-     */
-    public static function storeSensitive(int $residentId, string $fieldGroup, string $fieldKey, string $value, ?int $recordedBy = null): void
-    {
-        if (!in_array($fieldGroup, ['health', 'family_planning', 'program', 'disability'], true)) {
-            throw new RuntimeException('VALIDATION: Unknown sensitive field group.');
-        }
-        Database::run(
-            'INSERT INTO residents_sensitive (resident_id, field_group, field_key, field_value, recorded_by)
-             VALUES (?, ?, ?, ?, ?)
-             ON DUPLICATE KEY UPDATE field_value = VALUES(field_value), recorded_by = VALUES(recorded_by)',
-            [$residentId, $fieldGroup, $fieldKey, $value, $recordedBy]
-        );
-        // Log the ACTION and scope, never the value.
-        AuditLog::record([
-            'action'      => 'resident.sensitive_write',
-            'record_type' => 'resident',
-            'record_id'   => $residentId,
-            'scope'       => $fieldGroup . '.' . $fieldKey,
-            'outcome'     => 'success',
-        ], $recordedBy);
-    }
-
-    /** Sensitive read — only for holders of the sensitive-view grants. */
-    public static function readSensitive(int $residentId, ?string $fieldGroup = null): array
-    {
-        $sql = 'SELECT field_group, field_key, field_value, recorded_at FROM residents_sensitive WHERE resident_id = ?';
-        $params = [$residentId];
-        if ($fieldGroup !== null) {
-            $sql .= ' AND field_group = ?';
-            $params[] = $fieldGroup;
-        }
-        return Database::all($sql, $params);
+            'record_id'   => $ref,
+            'decision'    => $status,
+        ], $staffId);
     }
 }

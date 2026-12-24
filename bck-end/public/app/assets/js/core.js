@@ -9,8 +9,7 @@
   const U = B.util;
   const access = B.staffSession;
   const initialSession = access.read();
-  const staffTestPage = access.local() && location.pathname.endsWith("/staff-test.html");
-  if (initialSession.status === "active" || staffTestPage) {
+  if (initialSession.status === "active") {
     try { B.residentWorkflow.applyRecords(); } catch { /* Browser storage may be disabled. */ }
   }
   if (!D.residents.length && Array.isArray(window.__BIMS_LIVE_RESIDENTS__)) {
@@ -426,7 +425,7 @@
   // Official seal of Barangay Southern Davao (image files in assets/img).
   const seal = (cls = "seal") => `<img class="${cls}" src="assets/img/seal-256.png" srcset="assets/img/seal-128.png 128w, assets/img/seal-256.png 256w, assets/img/seal-512.png 512w" sizes="64px" alt="" aria-hidden="true" draggable="false">`;
 
-  /* ---------- Roles & permissions (RBAC demo) ---------- */
+  /* ---------- Roles & permissions ---------- */
   const censusEncoding = ['census-add','census-edit'];
   const censusReview = ['census-review','census-report'];
   const censusManagement = ['census-manage','census-control-public','census-control-internal','census-audit'];
@@ -436,7 +435,7 @@
   const documentAdministration=['doc-configure','doc-exempt','doc-invalidate'];
   const ROLES = {
     super: { label: "System Administrator", perms: ["download-supporting-documents", ...supportingDocumentReview, ...censusEncoding, ...censusReview, ...censusManagement, "census-finalize", "census-reopen", "census-correct", "dashboard", "residents", "voters", "households", "families", "puroks", "properties", "businesses", "farmers", "special", "census", "life-events", "documents", "reports", "users", "audit", "system", "sensitive", "edit", "approve", "review-resident", "duplicates", "migration"] },
-    admin: { label: "Barangay Admin", perms: [...supportingDocumentReview, ...censusEncoding, ...censusReview, ...censusManagement, "dashboard", "residents", "voters", "households", "families", "puroks", "properties", "businesses", "farmers", "special", "census", "life-events", "documents", "reports", "users", "audit", "system", "sensitive", "edit", "approve", "review-resident", "duplicates", "migration"] },
+    admin: { label: "Barangay Admin", perms: [...supportingDocumentReview, ...censusEncoding, ...censusReview, ...censusManagement, "census-finalize", "census-reopen", "census-correct", "dashboard", "residents", "voters", "households", "families", "puroks", "properties", "businesses", "farmers", "special", "census", "life-events", "documents", "reports", "users", "audit", "system", "sensitive", "edit", "approve", "review-resident", "duplicates", "migration"] },
     secretary: { label: "Secretary", perms: [...supportingDocumentReview, ...censusEncoding, ...censusReview, "dashboard", "residents", "voters", "households", "families", "puroks", "properties", "businesses", "farmers", "special", "census", "life-events", "documents", "reports", "sensitive", "edit", "approve", "review-resident", "duplicates", "migration"] },
     staff: { label: "Staff", perms: [...censusEncoding, "dashboard", "residents", "voters", "households", "families", "puroks", "properties", "businesses", "farmers", "census", "life-events", "documents", "edit"] },
     official: { label: "Official", perms: ["dashboard", "reports"] },
@@ -446,18 +445,30 @@
   for(const key of ['super','admin','secretary']) ROLES[key].perms.push(...documentEncoding,...documentProcessing);
   for(const key of ['super','admin']) ROLES[key].perms.push(...documentAdministration);
   const session = initialSession.session;
+  const serverAccount = B.api?.staffAccount?.();
+  const SERVER_GRANTS = { sensitive: "resident.view_sensitive", health: "resident.view_health",
+    "view-identifiable-minors": "resident.view_minors", "export-identifiable-minors": "resident.export_minors" };
+  // Pages that also need a server grant; without it they would only show errors or nothing.
+  const PAGE_GRANTS = { users: "user.manage", audit: "audit.view", system: "audit.view_detail", reports: "report.view", migration: "migration.stage",
+    documents: "document.request.view" };
+  for (const p of ["residents", "duplicates", "households", "families", "puroks", "properties", "businesses", "census", "life-events"]) PAGE_GRANTS[p] = "resident.view";
   const accountRole = (account) => account.roleKey || ({ Administrator: "admin", Secretary: "secretary", Official: "official" }[account.role] || "staff");
   const account = session?.accountId ? D.users.find(u => u.id === session.accountId && u.status === "Active") : null;
   const role = session?.accountId ? (account ? accountRole(account) : "") : session?.role || "";
-  const usableSession = () => Boolean(session && Object.hasOwn(ROLES, role) &&
+  // Staff pages always need the server's own sign-in, not just a browser session.
+  const usableSession = () => Boolean(session && (serverAccount || !B.api) && Object.hasOwn(ROLES, role) &&
     (!session.accountId || account?.status === "Active" && accountRole(account) === role));
   const can = (p) => {
-    if (!usableSession() || ["blotter", "voters", "farmers", "special"].includes(p)) return false;
+    if (!usableSession() || ["voters", "farmers", "special"].includes(p)) return false;
+    // Blotter access is decided by the server account alone.
+    if (p === "blotter") return Boolean(serverAccount?.permissions.some((grant) => ["blotter.record", "blotter.view"].includes(grant)));
     if(typeof p==='string'&&p.startsWith('doc-')){
       const current=access.read();
       if(current.status!=='active'||current.session.token!==session.token)return false;
     }
+    if (serverAccount && Object.hasOwn(SERVER_GRANTS, p)) return serverAccount.permissions.includes(SERVER_GRANTS[p]);
     const perm = p === "submissions" ? "residents" : p;
+    if (serverAccount && Object.hasOwn(PAGE_GRANTS, perm) && !serverAccount.permissions.includes(PAGE_GRANTS[perm])) return false;
     return (account?.permissions || ROLES[role].perms).includes(perm);
   };
   const staffPermissions = user => user ? (user.permissions || ROLES[accountRole(user)]?.perms || []) : [];
@@ -475,13 +486,13 @@
     const workflow=B.residentWorkflow;
     return Boolean(workflow?.identifiableAgeAllowed(workflow.age(record.dob,asOf),can,output));
   }
-  // Name shown in the workspace: the individual account, else the sign-in email (prototype), else the role.
+  // Name shown in the workspace: the individual account, else the sign-in email, else the role.
   const nameFromEmail = (e) => (e || "").split("@")[0].split(/[._\-\s]+/).filter(Boolean).map((w) => w[0].toUpperCase() + w.slice(1).toLowerCase()).join(" ");
-  const me = { name: account?.name || nameFromEmail(session?.email), email: account?.email || session?.email || "", barangay: "" };
+  const me = { name: account?.name || serverAccount?.fullName || nameFromEmail(session?.email), email: account?.email || session?.email || "", barangay: "" };
   // Each user can edit their own profile in Settings (saved on this device; backend: save to the user record).
   const profKey = () => `bims-profile:${(me.email || account?.id || role || "guest").toLowerCase()}`;
   const prof = store.get(profKey(), {}) || {};
-  if (prof.name) me.name = prof.name;
+  if (prof.name && !serverAccount) me.name = prof.name;
   Object.assign(me, { photo: prof.photo || "", position: prof.position || "", phone: prof.phone || "", nickname: prof.nickname || "" });
   if (!me.name) me.name = ROLES[role]?.label || "";
   // Redraw every avatar and name of the signed-in user on the page (top bar, sidebar, greeting…).
@@ -526,12 +537,13 @@
     {group:"Census & Services",items:[
       {k:"census",t:"Census",i:"clipboard-list",href:"census.html"},
       {k:"documents",t:"Documents",i:"file-text",href:"documents.html"},
+      {k:"blotter",t:"Incidents & Blotter",i:"scale",href:"blotter.html"},
       {k:"reports",t:"Reports",i:"chart-column",href:"reports.html"}]},
     {group:"Administration",items:[
       {k:"migration",t:"Record Migration",i:"database-backup",href:"migration.html"},
       {k:"users",t:"Users & Permissions",i:"user-cog",href:"users.html"},
       {k:"audit",t:"Audit Logs",i:"shield-check",href:"audit.html"},
-      {k:"system",t:"System Settings",i:"server-cog",href:"system.html"}]}
+      {k:"system",t:"System Status",i:"server-cog",href:"system.html"}]}
   ];
 
   /* ---------- Status → badge colour ---------- */
@@ -624,7 +636,7 @@
           </div>
           <div id="page" style="display:contents"></div>
         </main>
-        <footer class="foot"><span>© ${new Date().getFullYear()} ${esc(brgyName)}${D.BARANGAY.city ? ", " + esc(D.BARANGAY.city) : ""}${D.BARANGAY.province ? ", " + esc(D.BARANGAY.province) : ""}</span><span>Local workspace · Fictional records only</span></footer>
+        <footer class="foot"><span>© ${new Date().getFullYear()} ${esc(brgyName)}${D.BARANGAY.city ? ", " + esc(D.BARANGAY.city) : ""}${D.BARANGAY.province ? ", " + esc(D.BARANGAY.province) : ""}</span><span>Personal information · Authorized use only</span></footer>
       </div>
     </div>
     <div class="toasts" id="toasts" aria-live="polite"></div>`;
@@ -636,12 +648,15 @@
     $("#staffLogout").onclick = () => {
       redirecting = true;
       access.end();
+      B.api?.signOut?.();
       document.body.replaceChildren();
       location.replace(access.login("logout"));
     };
     $("#searchBtn").onclick = openPalette;
-    $$("[data-back]").forEach((b) => (b.onclick = () => { const same = document.referrer && new URL(document.referrer, location.href).origin === location.origin && !/(login|staff-test)\.html/.test(document.referrer); if (same && history.length > 1) history.back(); else location.href = "dashboard.html"; }));
+    $$("[data-back]").forEach((b) => (b.onclick = () => { const same = document.referrer && new URL(document.referrer, location.href).origin === location.origin && !/login\.html/.test(document.referrer); if (same && history.length > 1) history.back(); else location.href = "dashboard.html"; }));
     $("#setBtn").onclick = openSettings;
+    const codesLeft = sessionStorage.getItem("bims-codes-left");
+    if (codesLeft !== null) { sessionStorage.removeItem("bims-codes-left"); toast(codesLeft + (codesLeft === "1" ? " backup code left" : " backup codes left"), codesLeft > 2 ? "Cross out the one you used." : "Make new ones in Settings.", "warn"); }
     const reopen = sessionStorage.getItem("bims-reopen-settings");
     if (reopen) { sessionStorage.removeItem("bims-reopen-settings"); setTimeout(openSettings, 50); }
     const bell = $("#bellBtn");
@@ -675,7 +690,7 @@
   function setOffline(off) {
     store.set("bims-offline", off);
     $("#setBtn")?.classList.toggle("is-off", off);
-    toast("Connection mode changed", "Offline synchronization is unavailable in this prototype.", "warn");
+    toast("Connection mode changed", "Saving still needs the server; offline work is not available.", "warn");
   }
 
   /* Crop and zoom a picture before it becomes the profile photo. */
@@ -794,9 +809,19 @@
 
         <section class="set-sec"><h3>${icon("key-round")}Password</h3>
           <form id="pw2" novalidate class="set-form">
-            ${fields([{ n: "pwCur", l: "Current password", t: "password", req: 1 }, { n: "pwNew", l: "New password", t: "password", req: 1, hint: "At least 8 characters." }, { n: "pwCf", l: "Confirm new password", t: "password", req: 1 }])}
+            ${fields([{ n: "pwCur", l: "Current password", t: "password", req: 1 }, { n: "pwNew", l: "New password", t: "password", req: 1, hint: "At least 12 characters, with upper and lower case letters and a number." }, { n: "pwCf", l: "Confirm new password", t: "password", req: 1 }])}
             <div id="pwMsg"></div>
             <button class="btn" style="align-self:flex-start">${icon("key-round")}Change password</button>
+          </form>
+        </section>
+
+        <section class="set-sec" id="bcSec" hidden><h3>${icon("shield-check")}Backup codes</h3>
+          <p class="small muted">They sign you in when you don't have your phone. Each works once.</p>
+          <p id="bcLeft"></p>
+          <form id="bc" novalidate class="set-form">
+            ${fields([{ n: "bcPw", l: "Current password", t: "password", req: 1 }])}
+            <div id="bcMsg" role="alert"></div>
+            <button class="btn" style="align-self:flex-start">${icon("shield-check")}Make 10 new codes</button>
           </form>
         </section>
 
@@ -816,11 +841,15 @@
         </section>
 
         <section class="set-sec"><h3>${icon("info")}About</h3>
-          <p class="small muted">BIMS for Barangay Southern Davao, Panabo City · Front-end prototype, version 1.0. Personal information is handled under the Data Privacy Act of 2012 (RA 10173).</p>
+          <p class="small muted">BIMS for Barangay Southern Davao, Panabo City. Personal information is handled under the Data Privacy Act of 2012 (RA 10173).</p>
         </section>`,
       foot: `<button type="button" class="btn danger" id="setOut">${icon("log-out")}Sign out</button><button class="btn primary" data-close>Done</button>`,
     });
     m.el.classList.add("settings");
+    if (serverAccount) {
+      m.$("[name=pfName]").readOnly = true;
+      m.$("[name=pfName]").title = "Your name comes from your staff account. Ask an administrator to change it.";
+    }
     let photo = me.photo;
     const drawAv = () => { m.$("#pfAv").innerHTML = photo ? `<span class="avatar lg"><img src="${photo}" alt=""></span>` : `<span class="avatar lg">${initials(m.$("[name=pfName]").value || me.name)}</span>`; m.$("#pfRm").hidden = !photo; };
     const applyPhoto = () => {
@@ -849,7 +878,7 @@
       e.preventDefault(); if (!validate(m.$("#pf"))) return;
       const v = formData(m.$("#pf"));
       if (v.pfPhone && !/^(09|\+639)\d{9}$/.test(v.pfPhone.replace(/[\s-]/g, ""))) { toast("Check the mobile number", "Use 09XXXXXXXXX or +639XXXXXXXXX.", "err"); return; }
-      const next = { name: v.pfName.trim(), nickname: v.pfNick.trim(), position: v.pfPos.trim(), phone: v.pfPhone.trim(), photo };
+      const next = { name: serverAccount ? me.name : v.pfName.trim(), nickname: v.pfNick.trim(), position: v.pfPos.trim(), phone: v.pfPhone.trim(), photo };
       if (!saveProf(next)) { toast("Couldn't save your profile", "This browser's storage is full or blocked.", "err"); return; }
       Object.assign(me, next); refreshMe();
       toast("Profile saved", "Your name and photo are updated across the system.");
@@ -857,9 +886,28 @@
     m.$("#pw2").onsubmit = (e) => {
       e.preventDefault(); if (!validate(m.$("#pw2"))) return;
       const v = formData(m.$("#pw2")), msg = m.$("#pwMsg");
-      const bad = v.pwNew.length < 8 ? "The new password needs at least 8 characters." : v.pwNew !== v.pwCf ? "The new passwords don't match." : v.pwNew === v.pwCur ? "Choose a password different from your current one." : "";
+      const bad = v.pwNew !== v.pwCf ? "The new passwords don't match." : v.pwNew === v.pwCur ? "Choose a password different from your current one." : "";
       if (bad) { msg.innerHTML = `<div class="notice red">${icon("circle-x")}<span>${bad}</span></div>`; paint(); return; }
-      msg.innerHTML = ""; m.$("#pw2").reset(); toast("Password checked", "Saving a new password needs the server. Nothing was stored in this browser.", "warn");
+      try { B.api.changePassword(v.pwCur, v.pwNew); } catch (error) {
+        msg.innerHTML = `<div class="notice red">${icon("circle-x")}<span>${esc(error.message)}</span></div>`; paint(); return;
+      }
+      msg.innerHTML = ""; m.$("#pw2").reset(); toast("Password changed", "Other devices signed in to your account were signed out.");
+    };
+    // Only for accounts with a connected authenticator app.
+    const showLeft = (left) => {
+      m.$("#bcSec").hidden = left === undefined;
+      m.$("#bcLeft").innerHTML = `<span class="badge ${left > 2 ? "green" : "red"}">${left} of 10 left</span>`;
+    };
+    try { showLeft(B.api.signedInAs().backup_codes_left); } catch { /* The section stays hidden. */ }
+    m.$("#bc").onsubmit = (e) => {
+      e.preventDefault(); if (!validate(m.$("#bc"))) return;
+      const msg = m.$("#bcMsg");
+      try {
+        const codes = B.api.newBackupCodes(formData(m.$("#bc")).bcPw).backup_codes;
+        m.$("#bc").reset(); showLeft(codes.length);
+        msg.innerHTML = `<div class="notice" style="display:block"><b>Your new codes. They are shown only now.</b><br>Write them down and lock them away. The old ones no longer work.<div id="bcCodes" style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:10px;font-family:monospace;font-size:16px">${codes.map((code) => `<span>${esc(code)}</span>`).join("")}</div></div>`;
+      } catch (error) { msg.innerHTML = `<div class="notice red">${icon("circle-x")}<span>${esc(error.message)}</span></div>`; }
+      paint();
     };
     m.$$("[name=theme]").forEach((r) => r.onchange = () => setTheme(r.value)); // no reload, so drafts on the page are kept
     m.$$("[name=text]").forEach((r) => r.onchange = () => setPref("text", r.value));
@@ -1410,7 +1458,7 @@
     inp.focus();
   }
 
-  /* ---------- Personnel sample documents ---------- */
+  /* ---------- Prepared and issued documents ---------- */
   function clearanceHold(document, resident) {
     if (document.type !== "Barangay Clearance" && document.typeId !== "clearance") return "";
     const workflow = B.residentWorkflow;
@@ -1421,7 +1469,7 @@
       "Barangay Clearance is on hold for this resident. Confirm age and the applicable wording or eligibility with the barangay office before issuance.";
   }
 
-  function sampleSource(doc,grant,reprint=false) {
+  function documentSource(doc,grant,reprint=false) {
     const workflow=B.residentWorkflow, state=workflow?.read();
     const current=state?.documents[doc.id]||D.documents.find(row=>row.id===doc.id);
     if(!workflow||!current||!can('doc-view')||grant&&!can(grant)||
@@ -1433,19 +1481,22 @@
     if(grant&&(current.invalidation||current.issuance&&(!reprint||!can('doc-reprint')||
       current.events?.at(-1)?.action!=='reprint'||B.docFlow.validity(current,workflow.philippineToday())==='Expired')))
       throw Error('Record an authorized reprint of a valid issued document before generating another copy.');
-    if(current.typeId&&!current.draft&&!current.issuance)throw Error('Prepare the sample document before opening it.');
-    return {current,resident};
+    if(current.typeId&&!current.draft&&!current.issuance)throw Error('Prepare the document before opening it.');
+    // Only a type whose policy the barangay approved gives a document without the DRAFT mark.
+    const type=B.docFlow.requestConfiguration(state,current);
+    const marking=type?.approvalStatus!=='Approved policy recorded'?'DRAFT — NOT FOR OFFICIAL USE':current.issuance?'':'UNISSUED COPY';
+    return {current,resident,marking};
   }
-  function documentSampleRecord(doc,_resident,grant,reprint=false) {
-    const {current,resident}=sampleSource(doc,grant,reprint);
+  function documentRecord(doc,_resident,grant,reprint=false) {
+    const {current,resident,marking}=documentSource(doc,grant,reprint);
     const p=current.issuance||current.draft||{
       name:resident?U.fullName(resident):current.name,purok:resident?.purok||current.purok,
       address:[resident?.house,resident?.street].filter(Boolean).join(' '),type:current.type,purpose:current.purpose,
-      templateText:'Provisional legacy sample. Original issued-document content may be unavailable.',
-      signatory:'Authorized signatory (sample designation)'
+      templateText:'Older request. The original issued document may have had different content.',
+      signatory:'Authorized signatory'
     };
-    return {title:p.type,filename:'Sample-'+(current.issuance?.control||current.publicReference||current.id),
-      metadata:[['Document marking','SAMPLE — NOT FOR OFFICIAL USE'],
+    return {title:p.type,marking,filename:(marking?'Draft-':'')+(current.issuance?.control||current.publicReference||current.id),
+      metadata:[...(marking?[['Document marking',marking]]:[]),
         ['Record',current.issuance?B.docFlow.validity(current,B.residentWorkflow.philippineToday()):'UNISSUED COPY'],
         ['Request reference',current.publicReference||current.id],
         ...(current.issuance?[['Control number',p.control],['Issuance date',fmtDate(p.date)],['Template version',p.configurationVersion]]:[])],
@@ -1453,15 +1504,15 @@
         ['Purok',window.BIMS_CONFIG?.purokLabel?.(p.purok)||p.purok],['Purpose',p.purpose],
         ...(p.age==null?[]:[['Age at preparation or issuance',p.age]]),
         ...(p.business?[['Verified business',p.business]]:[])]},
-        {title:'Sample signatory designation',fields:[['Designation',p.signatory]]}]};
+        {title:'Authorized signatory',fields:[['Designation',p.signatory]]}]};
   }
   function certificate(doc,resident) {
-    try {return B.workspaceUI.printableMarkup(documentSampleRecord(doc,resident));}
+    try {return B.workspaceUI.printableMarkup(documentRecord(doc,resident));}
     catch(error){return '<p class="notice" role="status">'+esc(error.message)+'</p>';}
   }
 
   let jspdfP = null;
-  const loadJsPDF = () => jspdfP || (jspdfP = new Promise((res, rej) => { if (window.jspdf) return res(window.jspdf); const s = document.createElement("script"); s.src = "https://cdn.jsdelivr.net/npm/jspdf@2.5.1/dist/jspdf.umd.min.js"; s.onload = () => res(window.jspdf); s.onerror = () => { jspdfP = null; rej(new Error("load")); }; document.head.appendChild(s); }));
+  const loadJsPDF = () => jspdfP || (jspdfP = new Promise((res, rej) => { if (window.jspdf) return res(window.jspdf); const s = document.createElement("script"); s.src = "assets/vendor/jspdf.umd.min.js"; s.onload = () => res(window.jspdf); s.onerror = () => { jspdfP = null; rej(new Error("load")); }; document.head.appendChild(s); }));
   const dlP = window.claude && window.claude.use ? Promise.resolve().then(() => window.claude.use("downloads")).catch(() => null) : Promise.resolve(null);
   async function saveFile(blob, filename) {
     const dl = await Promise.race([dlP, new Promise((r) => setTimeout(() => r(undefined), 1200))]);
@@ -1475,20 +1526,20 @@
     toast("PDF downloaded", filename);
   }
   async function documentPdf(doc,resident,{reprint=false}={}) {
-    documentSampleRecord(doc,resident,'doc-pdf',reprint);
+    documentRecord(doc,resident,'doc-pdf',reprint);
     const {jsPDF}=await loadJsPDF();
-    const record=documentSampleRecord(doc,resident,'doc-pdf',reprint);
+    const record=documentRecord(doc,resident,'doc-pdf',reprint);
     if(!window.BIMS_SEAL_PNG)throw Error('The existing barangay seal could not be loaded.');
     const pdf=new jsPDF({unit:'mm',format:'a4'});
     const left=18,width=174,bottom=275;
     let y=0;
-    pdf.setProperties({title:record.title+' — sample',subject:record.filename,creator:'BIMS'});
+    pdf.setProperties({title:record.title,subject:record.filename,creator:'BIMS'});
     function heading(){
       pdf.setFillColor(255);pdf.rect(0,0,210,297,'F');
       pdf.addImage(window.BIMS_SEAL_PNG,'PNG',left,15,20,20);
       pdf.setFont('helvetica','bold');pdf.setFontSize(10);pdf.setTextColor(20,65,39);
       pdf.text('Barangay Southern Davao, Panabo City',44,23);
-      pdf.text('SAMPLE — NOT FOR OFFICIAL USE',44,31);
+      if(record.marking)pdf.text(record.marking,44,31);
       pdf.setDrawColor(183,156,96);pdf.line(left,39,left+width,39);y=49;
     }
     function line(text,size=10,bold=false){
@@ -1501,7 +1552,7 @@
     }
     heading();
     line(record.title,16,true);
-    for(const [label,value] of record.metadata.slice(1))line(label+': '+value);
+    for(const [label,value] of record.metadata.filter(([label])=>label!=='Document marking'))line(label+': '+value);
     y+=4;line(record.note);y+=4;
     for(const section of record.sections){
       line(section.title,12,true);
@@ -1519,7 +1570,7 @@
     if(button)button.disabled=true;
     try {
       const file=await documentPdf(doc,resident,options);
-      const name=documentSampleRecord(doc,resident,'doc-pdf',options?.reprint).filename;
+      const name=documentRecord(doc,resident,'doc-pdf',options?.reprint).filename;
       await saveFile(file,name.replace(/[^A-Za-z0-9 _.-]/g,'')+'.pdf');
       return true;
     }catch(error){toast('PDF unavailable',error.message,'err');return false;}
@@ -1557,6 +1608,6 @@
 
   // Note above summary cards when a purok filter narrows them.
   const scopeNote = (puroks = []) => puroks.length ? `<div class="scope-note" role="status">${icon("map-pin")}<span>Showing <b>${esc(puroks.length > 3 ? puroks.length + " puroks" : puroks.map(shortPurok).join(", "))}</b> only. Choose All puroks to see every record.</span></div>` : "";
-  B.ui = { scopeNote, meAvatar, refreshMe, individualAccount: Boolean(account), reviewAccountId: account?.id || "", esc, icon, paint, $, $$, fmtDate, initials, num, store, seal, shell, toast, modal, confirmBox, protectPublicDraft, fields, validate, markField, formData, stat, bars, growBars, stackbar, countBy, person, shortPurok, chart, cssColor, PALETTE, PALETTE_VARS, refreshColors, table, badge, toneOf, locked, sens, can, canIdentifyResident, canManageStaff, canChangeStaffGrant, staffPermissions, certificate, documentSampleRecord, clearanceHold, openPalette, downloadDocPdf, documentPdf, loadJsPDF, saveFile, theme, themeBtn, themePref, setTheme, waves, ring, growRings, C, me, meName, multi, scope, brgyName, brgyCol, brgyFilter, setScope, pubTop, pubFoot, ROLES, get role() { return role; } };
+  B.ui = { scopeNote, meAvatar, refreshMe, individualAccount: Boolean(account || serverAccount), reviewAccountId: account?.id || (serverAccount ? "STAFF-" + serverAccount.staffId : ""), esc, icon, paint, $, $$, fmtDate, initials, num, store, seal, shell, toast, modal, confirmBox, protectPublicDraft, fields, validate, markField, formData, stat, bars, growBars, stackbar, countBy, person, shortPurok, chart, cssColor, PALETTE, PALETTE_VARS, refreshColors, table, badge, toneOf, locked, sens, can, canIdentifyResident, canManageStaff, canChangeStaffGrant, staffPermissions, certificate, documentRecord, clearanceHold, openPalette, downloadDocPdf, documentPdf, loadJsPDF, saveFile, theme, themeBtn, themePref, setTheme, waves, ring, growRings, C, me, meName, multi, scope, brgyName, brgyCol, brgyFilter, setScope, pubTop, pubFoot, ROLES, get role() { return role; } };
 })();
 

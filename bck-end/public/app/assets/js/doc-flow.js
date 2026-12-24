@@ -1,7 +1,6 @@
 /* Document request flow helpers (Judiel J-06: tracking, preparation, pickup and release).
    Approved → Preparing Document → Ready for Pickup → Released.
-   Prototype only: tracking codes, history and payment records live in this browser.
-   The backend must generate codes, enforce transitions and log every change. */
+   The server checks every step again; see app/Models/DocumentRecord.php. */
 (function () {
   const D = BIMS.data;
   const CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // no 0/O or 1/I, easy to read aloud
@@ -64,11 +63,11 @@
       fee:type.fee, exemptions:type.fee?defaultExemptions.slice():[], validityDays:null,
       processing:'Staff will check the requirements and confirm the processing time.',
       pickup:'Bring your request reference and applicable original requirements to the barangay hall.',
-      prefix:['BC','CR','CI','BBC','CGMC'][i], signatory:'Authorized signatory (sample designation)',
-      templateText:'This sample records the verified information and purpose authorized for the request.',
+      prefix:['BC','CR','CI','BBC','CGMC'][i], signatory:'Authorized signatory',
+      templateText:'This document records the verified information below and the purpose of the request.',
       allowedFields:[...defaultFields,...(id==='business-clearance'?['business']:[])],
       requiredFields:[...requiredIdentity,...(id==='business-clearance'?['business']:[])],
-      requirements, version:1, changedAt:null, changedBy:'Prototype seed', reason:'Provisional configuration'};
+      requirements, version:1, changedAt:null, changedBy:'Original setup', reason:'Provisional configuration'};
   });
   const provisionals=defaults.map(type=>{
     const accepted=(id,label,options,extra={})=>({...evidence(id,label,extra.stage,extra.condition,extra.allowRecord),acceptedEvidence:options,...extra});
@@ -98,7 +97,7 @@
       requirements.push(accepted('endorsement','Endorsement or staff assessment',['Purok endorsement','Authorized staff assessment'],
         {mandatory:false}));
     const businessFields=type.id==='business-clearance'?['businessNature','businessLocation']:[];
-    return {...type,version:2,requirements,policySource:'Phase 7 corrections, fictional barangay configuration',
+    return {...type,version:2,requirements,policySource:'Starting configuration, to be confirmed by the barangay',
       approvalStatus:'Provisional',effectiveDate:'2026-12-20',reason:'Document-specific provisional requirements',
       allowedFields:[...type.allowedFields,'address',...businessFields],
       requiredFields:[...type.requiredFields,...businessFields]};
@@ -170,7 +169,7 @@
     Object.assign(copy,{effectiveDate,approvalStatus,policySource});
     for (const field of ['description','processing','pickup','signatory','templateText']) {
       const value=text(input[field]);
-      if(!value||value.length>900)throw Error('Complete the description, instructions and sample template information.');
+      if(!value||value.length>900)throw Error('Complete the description, instructions and document wording.');
       copy[field]=value;
     }
     return copy;
@@ -250,7 +249,7 @@
     }
     return {...summary,fees:feeCents/100,byType,byStatus};
   }
-  const feeLabel=amount=>amount?'PHP '+amount+' (sample fee)':'No sample fee listed';
+  const feeLabel=amount=>amount?'PHP '+amount:'No fee';
   const conditionLabels={Representative:'If requesting for another person','Newly registered':'If registration is pending or incomplete',
     'Rented business':'If the business rents its premises'};
   const stageTiming={Approval:'before approval',Issuance:'before issuance',Release:'before release'};
@@ -333,7 +332,7 @@
         (rule.acceptedEvidence?.length?'<p>Examples staff may accept: '+X.esc(rule.acceptedEvidence.join(', '))+'</p>':'')+
         '</details>':'')+'</li>').join('');
     return '<div class="workflow-stack"><h2>'+X.esc(type.name)+'</h2><p>'+X.esc(type.description)+'</p>'+
-      '<p class="notice gold">These sample requirements and fees are provisional. Confirm the current rules with the barangay before applying.</p>'+
+      (type.approvalStatus==='Approved policy recorded'?'':'<p class="notice gold">These requirements and fees may still change. Please confirm them with the barangay hall.</p>')+
       H.section('Before you apply',H.kv([['Who may apply',eligibilityLabels[type.eligibility]||type.eligibility],
         ['How to apply',type.channels.map(channel=>channel==='Walk-in'?'At the barangay hall':channel).join(', ')]]))+
       H.section('Supporting requirements','<p>The form will show which requirements apply to your answers.</p>'+
@@ -370,7 +369,7 @@
         fields(businessFields)+H.fields([{n:'premises',l:'Business premises',t:'select',o:['Owned','Rented','Other or not sure']}],
           {...draft,premises:draft.rentedBusiness?'Rented':draft.premises})+'</div></section>':'')+
       '<section class="form-section"><h3>Supporting requirements</h3>'+
-      '<p>Choose an available method for each applicable requirement. Attach only fictional JPG, PNG or PDF files. The combined limit is 512 KB.</p>'+
+      '<p>Choose an available method for each applicable requirement. Attach JPG, PNG or PDF files. The combined limit is 512 KB.</p>'+
       '<p data-no-applicable hidden>No additional supporting requirements apply to these answers.</p>'+
       type.requirements.filter(rule=>rule.kind==='Evidence').map(rule=>'<div class="workflow-member" data-document-evidence="'+X.esc(rule.id)+'">'+
         '<label class="field"><span class="label">'+X.esc(rule.label)+' · '+(rule.mandatory?'Required '+timing(rule):'Optional')+'</span>'+
@@ -380,7 +379,7 @@
         (rule.acceptedEvidence?.length?'<label class="field" data-kind-label hidden><span class="label">Evidence for '+X.esc(rule.label)+'</span>'+
           '<select class="input" data-evidence-kind><option value="">Choose evidence if known</option>'+
           rule.acceptedEvidence.map(kind=>'<option>'+X.esc(kind)+'</option>').join('')+'</select></label>':'')+
-        '<label class="field" data-file-label hidden><span class="label">Choose fictional evidence for '+X.esc(rule.label)+'</span>'+
+        '<label class="field" data-file-label hidden><span class="label">Choose a file for '+X.esc(rule.label)+'</span>'+
         '<input class="input" type="file" data-file accept=".jpg,.jpeg,.png,.pdf"></label>'+
         '<p class="small muted" data-evidence-state role="status"></p><div class="workflow-actions"><button type="button" class="btn sm" data-view-file hidden>View selection</button>'+
         '<button type="button" class="btn sm" data-remove-file hidden>Remove selection</button></div></div>').join('')+
@@ -489,7 +488,7 @@
   async function readAttachment(file) {
     const limit=512*1024;
     if(!['image/jpeg','image/png','application/pdf'].includes(file.type))
-      throw Error('Choose a fictional JPG, PNG or PDF.');
+      throw Error('Choose a JPG, PNG or PDF file.');
     let source=file,name=file.name;
     if(file.size>limit&&file.type.startsWith('image/')&&file.size<=16*1024*1024&&typeof createImageBitmap==='function'){
       const image=await createImageBitmap(file);
@@ -506,7 +505,7 @@
         name=file.name.replace(/\.[^.]+$/,'.jpg');
       }finally{image.close();}
     }
-    if(!source||source.size>limit)throw Error('Choose a smaller fictional file. Each attachment and the combined submission must fit within 512 KB.');
+    if(!source||source.size>limit)throw Error('Choose a smaller file. Each attachment and the combined submission must fit within 512 KB.');
     const bytes=new Uint8Array(await source.arrayBuffer()),chunks=[];
     for(let offset=0;offset<bytes.length;offset+=8192)
       chunks.push(String.fromCharCode(...bytes.subarray(offset,offset+8192)));
@@ -516,9 +515,9 @@
     if(!['image/jpeg','image/png','application/pdf'].includes(file.mime))return;
     const X=BIMS.ui,content=Uint8Array.from(atob(file.content),char=>char.charCodeAt(0));
     const url=URL.createObjectURL(new Blob([content],{type:file.mime}));
-    X.modal({title:'Fictional evidence preview',size:'lg',body:'<p>'+X.esc(file.name)+'</p>'+
-      (file.mime==='application/pdf'?'<iframe title="Fictional supporting PDF" sandbox src="'+url+'" style="width:100%;min-height:400px"></iframe>':
-        '<img alt="Fictional supporting evidence" src="'+url+'" style="max-width:100%;height:auto">'),
+    X.modal({title:'Supporting document',size:'lg',body:'<p>'+X.esc(file.name)+'</p>'+
+      (file.mime==='application/pdf'?'<iframe title="Supporting PDF" src="'+url+'" style="width:100%;min-height:400px"></iframe>':
+        '<img alt="Supporting document" src="'+url+'" style="max-width:100%;height:auto">'),
       foot:'<button class="btn" data-close>Close preview</button>',onClose:()=>URL.revokeObjectURL(url)});
   }
   BIMS.docFlow = { FLOW:D.DOC_FLOW, STATUSES:statuses, PICKUP:D.PICKUP, newCode, stamp, withHistory, ensure, feeOf,

@@ -5,21 +5,30 @@ declare(strict_types=1);
  *
  * Covers staff login (login_attempts) and private request access
  * (access_attempts). IPs are stored hashed — raw IPs are not persisted.
+ *
+ * All window arithmetic is done by the database clock, so a PHP/MySQL
+ * timezone mismatch cannot stretch or shrink a lockout.
+ *
+ * Failures are counted per (identifier, IP): someone guessing passwords is
+ * throttled at their own address and cannot lock the real owner out.
  */
 
 namespace Bims\Security;
 
+use Bims\Config\Config;
 use Bims\Core\Database;
 
 final class RateLimiter
 {
     private const IP_SALT_PREFIX = 'bims-ip';
+    private const ACCESS_WINDOW_SECONDS = 600;
+    /** One address may fail this many times the per-account limit in total. */
+    private const IP_WIDE_FACTOR = 4;
 
     /** Hash an IP with a server-side secret so DB leaks don't expose it. */
     public static function hashIp(string $ip): string
     {
-        $key = \Bims\Config\Config::appKey();
-        return hash_hmac('sha256', $ip, $key . self::IP_SALT_PREFIX);
+        return hash_hmac('sha256', $ip, Config::appKey() . self::IP_SALT_PREFIX);
     }
 
     public static function recordLogin(string $identifier, string $ip, bool $success): void
@@ -39,48 +48,77 @@ final class RateLimiter
     }
 
     /**
-     * Consecutive-failure lockout check for one identifier.
-     * Returns seconds remaining in lockout, or 0 when allowed.
+     * Seconds until this caller may try to sign in again; 0 when allowed.
+     * A successful sign-in clears that account's earlier failures from the
+     * same address. Callers must not record attempts made while blocked,
+     * otherwise retrying would extend the wait.
      */
     public static function loginBlocked(string $identifier, string $ip): int
     {
-        $max = \Bims\Config\Config::int('AUTH_MAX_ATTEMPTS', 5);
-        $window = \Bims\Config\Config::int('AUTH_LOCKOUT_MINUTES', 15) * 60;
-        $since = date('Y-m-d H:i:s', time() - $window);
+        $max = max(1, Config::int('AUTH_MAX_ATTEMPTS', 5));
+        $window = Config::int('AUTH_LOCKOUT_MINUTES', 15) * 60;
+        $ipHash = self::hashIp($ip);
 
-        $row = Database::one(
-            'SELECT COUNT(*) AS fails FROM login_attempts
-             WHERE identifier = ? AND success = 0 AND attempted_at >= ?',
-            [$identifier, $since]
+        $account = self::remaining(
+            'SELECT TIMESTAMPDIFF(SECOND, attempted_at, NOW()) AS age
+               FROM login_attempts
+              WHERE identifier = ? AND ip_hash = ? AND success = 0
+                AND attempt_id > (SELECT COALESCE(MAX(ok.attempt_id), 0) FROM login_attempts ok
+                                   WHERE ok.identifier = ? AND ok.ip_hash = ? AND ok.success = 1)
+              ORDER BY attempt_id DESC LIMIT 1 OFFSET ?',
+            [$identifier, $ipHash, $identifier, $ipHash, $max - 1],
+            $window
         );
-        $fails = (int) ($row['fails'] ?? 0);
-
-        if ($fails < $max) {
-            return 0;
-        }
-
-        // Block until the oldest relevant failure ages out of the window.
-        $oldest = Database::one(
-            'SELECT MIN(attempted_at) AS t FROM login_attempts
-             WHERE identifier = ? AND success = 0 AND attempted_at >= ?',
-            [$identifier, $since]
+        $address = self::remaining(
+            'SELECT TIMESTAMPDIFF(SECOND, attempted_at, NOW()) AS age
+               FROM login_attempts
+              WHERE ip_hash = ? AND success = 0
+              ORDER BY attempt_id DESC LIMIT 1 OFFSET ?',
+            [$ipHash, $max * self::IP_WIDE_FACTOR - 1],
+            $window
         );
-        $oldestTs = strtotime((string) ($oldest['t'] ?? 'now'));
-        return max(1, ($oldestTs + $window) - time());
+        return max($account, $address);
     }
 
-    /** Sliding-window cap for public lookups (request ref + IP). */
+    /**
+     * Second step: wrong codes for one account from all addresses together. Unlike
+     * loginBlocked() this cannot shut out the owner, because giving a code already
+     * takes the right password.
+     */
+    public static function codeBlocked(string $identifier): int
+    {
+        return self::remaining(
+            'SELECT TIMESTAMPDIFF(SECOND, attempted_at, NOW()) AS age
+               FROM login_attempts
+              WHERE identifier = ? AND success = 0
+                AND attempt_id > (SELECT COALESCE(MAX(ok.attempt_id), 0) FROM login_attempts ok WHERE ok.identifier = ? AND ok.success = 1)
+              ORDER BY attempt_id DESC LIMIT 1 OFFSET ?',
+            [$identifier, $identifier, 2 * max(1, Config::int('AUTH_MAX_ATTEMPTS', 5)) - 1],
+            Config::int('AUTH_LOCKOUT_MINUTES', 15) * 60
+        );
+    }
+
+    /** Seconds until this address may look up the request again; 0 when allowed. */
     public static function accessBlocked(string $requestRef, string $ip): int
     {
-        $max = \Bims\Config\Config::int('AUTH_MAX_ATTEMPTS', 5);
-        $window = 10 * 60; // 10 minutes for public endpoints
-        $since = date('Y-m-d H:i:s', time() - $window);
-
-        $row = Database::one(
-            'SELECT COUNT(*) AS fails FROM access_attempts
-             WHERE request_ref = ? AND success = 0 AND attempted_at >= ? AND ip_hash = ?',
-            [$requestRef, $since, self::hashIp($ip)]
+        $max = max(1, Config::int('AUTH_MAX_ATTEMPTS', 5));
+        return self::remaining(
+            'SELECT TIMESTAMPDIFF(SECOND, attempted_at, NOW()) AS age
+               FROM access_attempts
+              WHERE request_ref = ? AND ip_hash = ? AND success = 0
+              ORDER BY attempt_id DESC LIMIT 1 OFFSET ?',
+            [$requestRef, self::hashIp($ip), $max - 1],
+            self::ACCESS_WINDOW_SECONDS
         );
-        return ((int) ($row['fails'] ?? 0)) >= $max ? $window : 0;
+    }
+
+    /**
+     * The query returns the age of the Nth most recent failure. While that
+     * failure is inside the window, N failures are too: wait for it to leave.
+     */
+    private static function remaining(string $sql, array $params, int $window): int
+    {
+        $row = Database::one($sql, $params);
+        return $row === null ? 0 : max(0, $window - max(0, (int) $row['age']));
     }
 }

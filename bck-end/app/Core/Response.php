@@ -5,7 +5,7 @@ declare(strict_types=1);
  *
  * Follows Documentation/03 API conventions: stable error codes, safe
  * messages, field paths. Never leaks stack traces, SQL or paths to the
- * client; detailed errors go to storage/logs only when APP_DEBUG=true.
+ * client; errors are written to storage/logs (see ErrorLog).
  */
 
 namespace Bims\Core;
@@ -25,6 +25,62 @@ final class Response
     public static function ok(mixed $data): never
     {
         self::json(['ok' => true, 'data' => $data]);
+    }
+
+    /** 200 with data that is already JSON text; compressed, as it can be large. */
+    public static function rawOk(string $json): never
+    {
+        if (self::canCompress()) {
+            self::compressedOk(self::compress($json));
+        }
+        header('Content-Type: application/json; charset=utf-8');
+        header('Vary: Accept-Encoding');
+        echo '{"ok":true,"data":', $json, '}';
+        exit;
+    }
+
+    public static function canCompress(): bool
+    {
+        return str_contains($_SERVER['HTTP_ACCEPT_ENCODING'] ?? '', 'gzip') && !ini_get('zlib.output_compression');
+    }
+
+    /** A whole answer, ready for compressedOk(). */
+    public static function compress(string $json): string
+    {
+        return (string) gzencode('{"ok":true,"data":' . $json . '}', 1);
+    }
+
+    public static function compressedOk(string $body): never
+    {
+        header('Content-Type: application/json; charset=utf-8');
+        header('Vary: Accept-Encoding');
+        header('Content-Encoding: gzip');
+        echo $body;
+        exit;
+    }
+
+    /** Send a private file; the caller has checked access and logged it. */
+    public static function file(string $path, string $mime, string $name, bool $download): never
+    {
+        header('Content-Type: ' . $mime);
+        header('Content-Length: ' . filesize($path));
+        header('Content-Disposition: ' . ($download ? 'attachment' : 'inline') . "; filename*=UTF-8''" . rawurlencode($name));
+        readfile($path);
+        exit;
+    }
+
+    /** Turn a model's coded error ("CONFLICT: ...") into its HTTP response. */
+    public static function fromError(\RuntimeException $e): never
+    {
+        [$code, $message] = explode(': ', $e->getMessage(), 2) + [1 => ''];
+        match ($code) {
+            'NOT_FOUND'  => self::notFound('Record not found.'),
+            'CONFLICT'   => self::conflict($message),
+            'VALIDATION' => self::unprocessable($message),
+            'FORBIDDEN'  => self::forbidden($message),
+            'GATES_OPEN' => self::conflict('This request is not ready to be issued.', ['gates' => explode(',', $message)]),
+            default      => self::serverError($e),
+        };
     }
 
     /** 400 malformed request. */
@@ -58,9 +114,9 @@ final class Response
     }
 
     /** 409 stale revision / conflicting state. */
-    public static function conflict(string $message = 'State changed; reload and retry.'): never
+    public static function conflict(string $message = 'State changed; reload and retry.', array $fields = []): never
     {
-        self::json(['ok' => false, 'error' => ['code' => 'conflict', 'message' => $message]], 409);
+        self::json(['ok' => false, 'error' => ['code' => 'conflict', 'message' => $message, 'fields' => $fields]], 409);
     }
 
     /** 429 rate limited. */
@@ -70,12 +126,17 @@ final class Response
         self::json(['ok' => false, 'error' => ['code' => 'rate_limited', 'message' => 'Too many attempts. Try again later.']], 429);
     }
 
+    /** 503 closed for a moment, for everyone. */
+    public static function unavailable(string $message): never
+    {
+        header('Retry-After: 60');
+        self::json(['ok' => false, 'error' => ['code' => 'unavailable', 'message' => $message]], 503);
+    }
+
     /** 500 — safe generic body; detail only in server logs. */
     public static function serverError(\Throwable $e): never
     {
-        if (\Bims\Config\Config::bool('APP_DEBUG', false)) {
-            error_log('[BIMS] ' . $e->getMessage() . ' @ ' . $e->getFile() . ':' . $e->getLine());
-        }
-        self::json(['ok' => false, 'error' => ['code' => 'server_error', 'message' => 'Unexpected error. Please retry.']], 500);
+        $reference = ErrorLog::write($e);
+        self::json(['ok' => false, 'error' => ['code' => 'server_error', 'message' => 'Unexpected error. Please retry. If it happens again, report reference ' . $reference . '.', 'reference' => $reference]], 500);
     }
 }

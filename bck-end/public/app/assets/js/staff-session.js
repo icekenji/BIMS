@@ -1,7 +1,5 @@
-/* Prototype test sessions. Production login and permissions must use the backend.
-   The front-end prototype allows a test session on any host (local server, GitHub Pages,
-   artifact preview) so the team can review staff pages. This is NOT authentication:
-   the backend must replace it with real sign-in and server-side permission checks. */
+/* The browser's side of a staff session: idle timeout and which page to return to.
+   Signing in and all permissions are decided by the server (login.js, bims-live.js). */
 (function () {
   const folder = location.pathname.slice(0, location.pathname.lastIndexOf('/') + 1);
   const key = 'bims-staff-test-session-v1:' + folder;
@@ -13,7 +11,7 @@
     'dashboard.html', 'residents.html', 'submissions.html', 'duplicates.html',
     'life-events.html', 'households.html', 'families.html', 'properties.html',
     'puroks.html', 'businesses.html', 'census.html', 'documents.html', 'reports.html',
-    'migration.html', 'users.html', 'audit.html', 'system.html'
+    'blotter.html', 'migration.html', 'users.html', 'audit.html', 'system.html'
   ]);
   function target(value) {
     const path = String(value || '').split(/[?#]/, 1)[0];

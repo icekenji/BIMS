@@ -50,7 +50,6 @@
     const grids=rows.filter(row=>row.some(W.canField)).map(row=>'<div class="grid-form workflow-fields">'+fields(row,values,prefix)+'</div>').join('');
     return grids?section(title,grids+extra(title)):'';
   }).join('');
-  const sampleImage=(sample,alt)=>'<img class="fictional-sample-image" src="data:image/svg+xml,'+X.esc(encodeURIComponent(sample.content))+'" alt="'+X.esc(alt)+'">';
 
   const extract=(root,prefix='')=>Object.fromEntries(Object.entries(X.formData(root)).filter(([n])=>n.startsWith(prefix)).map(([n,v])=>[n.slice(prefix.length),typeof v==='string'?v.trim():v]));
 
@@ -304,26 +303,42 @@
         document.history.map(event=>kv([['Status',event.status],['Method',event.method],['Findings',event.findings],
           ['Reviewer',event.reviewer],['Recorded at',showDate(event.at)]])).join('')+'</details>':'');
   }
-  function evidencePreview(sample,empty='Preview unavailable.') {
-    if(!sample)return '<p role="status">'+X.esc(empty)+'</p>';
-    if(sample.mime==='image/svg+xml')return sampleImage(sample,'Fictional supporting image');
-    if(sample.mime==='application/pdf'){
-      if(!sample.preview)return '<p role="status">PDF preview unavailable.</p>';
-      return '<article class="record-sheet" aria-label="Fictional PDF preview"><p class="small">Fictional PDF · Page 1 of 1</p>'+
-        '<h3>'+X.esc(sample.preview.title)+'</h3><p>'+X.esc(sample.preview.note)+'</p></article>';
+  /* A file chosen by the resident, ready to send. Pictures are made smaller and saved again,
+     which also removes hidden details such as where the photo was taken. */
+  async function readUpload(file) {
+    if(!['image/jpeg','image/png','application/pdf'].includes(file.type))throw Error('Choose a JPG, PNG or PDF file.');
+    let source=file,name=file.name;
+    if(file.type==='application/pdf'){
+      if(file.size>5*1024*1024)throw Error('Choose a PDF of up to 5 MB.');
+    }else{
+      if(file.size>30*1024*1024)throw Error('This picture is too large.');
+      let image;
+      try{image=await createImageBitmap(file);}catch{throw Error('This picture could not be opened. Try another one.');}
+      const canvas=document.createElement('canvas'),scale=Math.min(1,1800/Math.max(image.width,image.height));
+      canvas.width=Math.max(1,Math.round(image.width*scale));
+      canvas.height=Math.max(1,Math.round(image.height*scale));
+      const context=canvas.getContext('2d',{alpha:false});
+      context.fillStyle='#fff';
+      context.fillRect(0,0,canvas.width,canvas.height);
+      context.drawImage(image,0,0,canvas.width,canvas.height);
+      image.close();
+      source=await new Promise(resolve=>canvas.toBlob(resolve,'image/jpeg',0.82));
+      if(!source)throw Error('This picture could not be opened. Try another one.');
+      name=name.replace(/\.[^.]+$/,'')+'.jpg';
     }
-    if(sample.mime==='text/plain')return '<p>'+X.esc(sample.content)+'</p>';
-    return '<p role="status">Unsupported file type.</p>';
+    const bytes=new Uint8Array(await source.arrayBuffer()),chunks=[];
+    if(file.type==='application/pdf'&&String.fromCharCode(...bytes.subarray(0,5))!=='%PDF-')throw Error('This file is not a real PDF.');
+    for(let offset=0;offset<bytes.length;offset+=8192)chunks.push(String.fromCharCode(...bytes.subarray(offset,offset+8192)));
+    return {name:name.replace(/[<>]/g,'_').slice(-120),mime:source.type,bytes:bytes.length,content:btoa(chunks.join(''))};
   }
-  function downloadSample(sample) {
-    const url=URL.createObjectURL(new Blob([sample.content],{type:sample.mime}));
+  function downloadFile(file) {
+    const url=URL.createObjectURL(new Blob([Uint8Array.from(atob(file.content),char=>char.charCodeAt(0))],{type:file.mime}));
     const link=document.createElement('a');
     link.href=url;
-    link.download=sample.name;
+    link.download=file.name;
     link.click();
     setTimeout(()=>URL.revokeObjectURL(url),1000);
   }
-
 
   const recordValue=answer=>answer==null||typeof answer==='string'&&!answer.trim()?'Not provided':
     answer===true?'Yes':answer===false?'No':String(window.BIMS_CONFIG?.purokLabel?.(answer)??answer);
@@ -650,7 +665,7 @@
     return '<section class="form-section workflow-stack" data-credentials><h3>Private Access Credentials</h3>'+
       '<p>Keep your PIN confidential. Use it with your reference to open private request details. Staff do not need your PIN for physical pickup.</p>'+
       '<div class="field"><label for="requestPrivatePin">Private Access PIN</label><input class="input" id="requestPrivatePin" type="password" readonly autocomplete="off" value="******"></div>'+
-      '<p class="small muted">These fictional credentials work in this browser tab.</p>'+
+      '<p class="small muted">Use them on Track My Request from any device. The PIN is shown only now.</p>'+
       '<div><button type="button" class="btn" data-toggle-pin aria-controls="requestPrivatePin" aria-pressed="false">Show PIN</button></div>'+
       '<div class="public-confirmation-actions"><button type="button" class="btn" data-copy-credentials>Copy reference and PIN</button>'+
       '<button type="button" class="btn" data-private-receipt>Save confidential receipt</button></div>'+
@@ -740,7 +755,7 @@
     };
   }
 
-  BIMS.workspaceUI={listingButtons,openListing,bindListing,openPrintable,downloadPrintable,printPrintable,printableMarkup,prepareRecordPreview,recordValue,recordDate,verificationForm,selectVerification,verificationValues,verificationHistory,documentMetadata,downloadSample,value,kv,section,details,presentationGroups,fields,form,sampleImage,extract,conditional,issue,residentLink,choices,chosen,label,familyLabel,safeHref,
-    trackingHref,confirmationReference,confirmationNavigation,bindConfirmationReference,credentialMarkup,bindCredentials,openRequestRecovery,evidencePreview};
+  BIMS.workspaceUI={listingButtons,openListing,bindListing,openPrintable,downloadPrintable,printPrintable,printableMarkup,prepareRecordPreview,recordValue,recordDate,verificationForm,selectVerification,verificationValues,verificationHistory,documentMetadata,readUpload,downloadFile,value,kv,section,details,presentationGroups,fields,form,extract,conditional,issue,residentLink,choices,chosen,label,familyLabel,safeHref,
+    trackingHref,confirmationReference,confirmationNavigation,bindConfirmationReference,credentialMarkup,bindCredentials,openRequestRecovery};
 })();
 

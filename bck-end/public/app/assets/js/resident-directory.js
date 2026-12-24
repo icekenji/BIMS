@@ -75,7 +75,7 @@
       const enabled = can('reports') && W.identityAggregateEnabled();
       return {
         category: {...category,unavailable:!enabled,
-          note:enabled?'Approved fictional demo responses only. Small groups are suppressed.':'Voluntary identity reporting is disabled.'},
+          note:enabled?'Voluntary responses of approved residents only. Small groups are not shown.':'Voluntary identity reporting is disabled.'},
         location:'',unit:'voluntary Yes responses',restricted:true,count:enabled?W.identityAggregate():null
       };
     }

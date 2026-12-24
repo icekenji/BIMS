@@ -32,7 +32,7 @@
         <p>A representative should bring identification and proof of authority. Staff verify the request before giving a reference or setting a new PIN.</p>
       </div></details>
       <div id="out" aria-live="polite"></div>
-      <p class="small muted">Demo tracking uses the XAMPP database. Private access requires the PIN from your request receipt.</p>
+      <p class="small muted">Private access requires the PIN from your request receipt.</p>
     </div></main>${X.pubFoot()}`;
   const form=document.querySelector('#tf'),out=document.querySelector('#out'),help=document.querySelector('#recovery');
   const ref=form.elements.ref,code=form.elements.code;

@@ -2,7 +2,7 @@
   const {ui: X, residentWorkflow: W, workspaceUI: H} = BIMS;
   const steps = ['Request type','Address','People','Livelihood & services','Health','Housing & facilities','Review'];
   const personSteps = {
-    2:['Basic resident information','Identity','Person submitting this information','Contact Information','Household relationship','Voluntary identity (fictional demo only)'],
+    2:['Basic resident information','Identity','Person submitting this information','Contact Information','Household relationship','Voluntary identity (optional)'],
     3:['Education & livelihood','Social & demographic information'],
     4:['Health information']
   };
@@ -21,18 +21,16 @@
   let intentId=restoredReceipt?savedIntent:W.id('INT');
   const savedSections = new Set();
   const evidence = new Map();
-  const demoNumbers = new Map();
-  const pendingIdSamples = new Set();
   const householdSample='household';
   const savedDocuments=[];
   const editedDocuments=new Map();
   let documentsAnswer='';
   let documentConfirmation;
-  const hasDocumentDraft=item=>Boolean(item?.purpose||item?.type||item?.ready);
+  const hasDocumentDraft=item=>Boolean(item?.purpose||item?.type||item?.file);
   const pendingDocuments=()=>[...evidence].flatMap(([owner,item])=>hasDocumentDraft(item)?[{...item,owner}]:[]);
   const attachmentSelections=documents=>documents.map(item=>({
     ...(item.owner===householdSample?{owner:householdSample}:{memberId:item.owner}),type:item.type,
-    ...(item.sample?{sample:item.sample}:item.ready?{}:{sample:'none'})
+    ...(item.file?{file:item.file}:{})
   }));
   function discardDocument(owner){
     evidence.delete(owner);
@@ -49,6 +47,7 @@
   let photoPending=false,photoIssue='',photoRevision=0;
   let step = 0;
   let submitted = false;
+  let sending = false;
   const protection = X.protectPublicDraft();
 
   // Staff visibility rules still apply to stored records. This form renders only the current draft.
@@ -88,7 +87,7 @@
   }
 
   const documentReady=item=>W.supportingDocumentTypes.includes(item.type)&&sampleApplicable(item.type,item.owner);
-  const attachmentLabel=item=>item.ready?'Fictional file attached. Pending verification.':'No file attached';
+  const attachmentLabel=item=>item.file?'File attached: '+H.value(item.file.name):'No file attached';
 
   function confirmDocumentDrafts(documents){
     const complete=documents.every(documentReady);
@@ -158,7 +157,7 @@
     if (!stepHasErrors) return;
     // The multi-select writes its hidden value on change before the event reaches the form.
     const multiChoice = input.matches('[data-multi] input[type="checkbox"]');
-    if (multiChoice ? event.type !== 'change' : !input.matches('[name]') && !input.matches('[data-demo-pcn]') && input.id !== 'declare') return;
+    if (multiChoice ? event.type !== 'change' : !input.matches('[name]') && input.id !== 'declare') return;
     capture();
     showStepValidation(validateStep());
   }
@@ -190,7 +189,7 @@
       if (type!==draft.type) {
         draft.housingMode = undefined;
         draft.housing = {};
-        draft.attachments=[];draft.housePhoto=undefined;photoIssue='';clearDocuments();demoNumbers.clear();sampleMemberId=draft.members[0].draftMemberId;
+        draft.attachments=[];draft.housePhoto=undefined;photoIssue='';clearDocuments();sampleMemberId=draft.members[0].draftMemberId;
       }
       draft.type = type;
     }
@@ -233,14 +232,12 @@
     if(step===2||step===3||step===5){
       for(const member of draft.members){
         const sample=evidence.get(member.draftMemberId);
-        if(sample?.type&&(!sampleApplicable(sample.type,member.draftMemberId)||
-          sample.sample==='national-id'&&!W.nationalIdApplicable(member)))discardDocument(member.draftMemberId);
+        if(sample?.type&&!sampleApplicable(sample.type,member.draftMemberId))discardDocument(member.draftMemberId);
       }
       for(let index=savedDocuments.length-1;index>=0;index--){
         const item=savedDocuments[index];
         const member=draft.members.find(row=>row.draftMemberId===item.owner);
-        if(!sampleApplicable(item.type,item.owner)||item.owner!==householdSample&&!member||
-          item.sample==='national-id'&&!W.nationalIdApplicable(member))savedDocuments.splice(index,1);
+        if(!sampleApplicable(item.type,item.owner)||item.owner!==householdSample&&!member)savedDocuments.splice(index,1);
       }
       const shared=evidence.get(householdSample);
       if(draft.housingMode!=='report'||shared?.type&&!sampleApplicable(shared.type,householdSample))discardDocument(householdSample);
@@ -261,12 +258,6 @@
       const input = body.querySelector('[name="' + prefix + field.n + '"]');
       if (input) fieldErrors.push({input, message:errors.join(' ')});
       issues.push(...errors);
-    }
-    const number = body.querySelector('#'+prefix+'demo_pcn');
-    if(number?.getAttribute?.('aria-invalid')==='true'&&!number.closest('[hidden]')){
-      const message='Use one of the fictional PCN examples or leave the field blank.';
-      fieldErrors.push({input:number,message});
-      issues.push(message);
     }
     return {input:fieldErrors[0]?.input, fieldErrors, message:issues.join(' ')};
   }
@@ -361,8 +352,6 @@
   function memberCard(member, index) {
     const prefix = 'm' + index + '_';
     const title = draft.type==='Household registration'?'Household member '+(index+1)+(member.first?' · '+member.first:''):'Resident information';
-    const preview=step===2&&index===0&&draft.type==='New registration'?W.identityPreviewFields():[];
-    const demo=preview.length?'<section class="form-section identity-preview"><h3>Optional identity preview</h3><p class="muted">For a fictional adult filling in their own form. These selections stay on this screen and are excluded from the submission.</p><div data-identity-preview inert><div class="grid-form">'+H.fields(preview,{},'preview_')+'</div></div></section>':'';
     const authority = step === 2 && index > 0 ? X.fields([{
       n: prefix + 'restrictedAuthority', t: 'check', v: member.restrictedAuthority,
       l: 'This member provided their own restricted answers, or I am authorized to provide them.'
@@ -372,11 +361,11 @@
     const sections=displayedStepGroups().map(([heading,fields])=>contactGroup(heading)?
       H.section('Contact Information','<div class="grid-form workflow-fields" data-contact-fields style="grid-template-columns:repeat(auto-fit,minmax(min(100%,290px),1fr))">'+
         H.fields(fields,member,prefix)+'</div>'):
-      H.form([[heading,fields]],member,prefix,title=>title==='Identity evidence'&&W.nationalIdDemoAvailable()?nationalIdMarkup(prefix):'')).join('');
+      H.form([[heading,fields]],member,prefix)).join('');
     return `<details class="workflow-member" data-member="${index}" data-member-id="${H.value(member.draftMemberId)}"${savedSections.has(memberSection)?'':' open'}><summary class="member-summary"><strong>${H.value(title)}</strong> <span data-member-completion>${complete?'Complete for this step':'Required answers pending'}</span></summary><div class="workflow-stack">
       ${step === 2 && index > 0 ? '<div class="workflow-actions"><button type="button" class="btn sm" data-remove="' + index + '">Remove member</button></div>' : ''}
       ${sections}
-      ${demo}${authority}
+      ${authority}
       ${draft.type==='Household registration'?'<div class="workflow-actions"><button type="button" class="btn sm" data-save-member>Save member information</button></div>':''}
     </div></details>`;
   }
@@ -406,7 +395,7 @@
         hideEmptySections();
       }
       const updateCompletion = event => {
-        if(!event.target.matches('[name],[data-demo-pcn],[data-multi] input[type="checkbox"]'))return;
+        if(!event.target.matches('[name],[data-multi] input[type="checkbox"]'))return;
         const current=W.withSeniorAge({...draft.members[index],...H.extract(card,prefix)});
         card.querySelector('[data-member-completion]').textContent=validateFields(current,fields,prefix).message?
           'Required answers pending':'Complete for this step';
@@ -421,32 +410,17 @@
         card.querySelector('[data-member-completion]').textContent='Complete for this step';
         card.querySelector('summary').focus();
       });
-      if(step===2&&W.nationalIdDemoAvailable())bindNationalId(card,prefix);
       const dob = card.querySelector('[name="' + prefix + 'dob"]');
       if (!dob) continue;
-      const preview=card.querySelector('[data-identity-preview]');
-      if(preview) H.conditional(preview,W.identityPreviewFields(),'preview_');
       const showAge = () => {
         const years=W.age(dob.value);
         card.querySelector('[data-age]').textContent=years??'\u2014';
-        if(!preview)return;
-        preview.inert=years===null||years<18||card.querySelector('[name="'+prefix+'submitterRole"]').value!=='self';
-        preview.closest('.identity-preview').hidden=preview.inert;
-        if(preview.inert){
-          for(const input of preview.querySelectorAll('input,select')){
-            input.value='';
-            input.dispatchEvent(new Event('bims:sync'));
-          }
-          preview.dispatchEvent(new Event('change'));
-        }
       };
       dob.addEventListener('input', showAge);
       dob.addEventListener('change', showAge);
-      card.querySelector('[name="'+prefix+'submitterRole"]')?.addEventListener('change',showAge);
       showAge();
     }
     body.querySelector('#addMember')?.addEventListener('click', () => {
-      pendingIdSamples.clear();
       capture();
       draft.members.push(makeMember());
       draw();
@@ -455,11 +429,10 @@
     for (const button of body.querySelectorAll('[data-remove]')) {
       button.onclick = async () => {
         const index=Number(button.dataset.remove),id=draft.members[index].draftMemberId;
-        if(!await X.confirmBox({title:'Remove household member?',text:'Remove this member and their sample from this draft?',ok:'Remove draft member',danger:true}))return;
+        if(!await X.confirmBox({title:'Remove household member?',text:'Remove this member and their documents from this draft?',ok:'Remove draft member',danger:true}))return;
         capture();
-        pendingIdSamples.clear();
         draft.members=draft.members.filter(member=>member.draftMemberId!==id);
-        discardDocument(id);demoNumbers.delete(id);if(sampleMemberId===id)sampleMemberId=draft.members[0].draftMemberId;
+        discardDocument(id);if(sampleMemberId===id)sampleMemberId=draft.members[0].draftMemberId;
         draw(true);
       };
     }
@@ -485,101 +458,22 @@
 
 
 
-  const sampleMatches=async(file,sample)=>file.name===sample.name&&file.size===sample.content.length&&
-    (!file.type||file.type===sample.mime)&&await file.text()===sample.content;
-  const sampleImage=()=>'<img class="house-photo-preview" src="data:image/svg+xml,'+
-    encodeURIComponent(W.sampleHousePhoto.content)+'" alt="Fictional dwelling sample">';
-  function nationalIdMarkup(prefix){
-    return '<div class="national-demo" data-national-demo hidden>'+
-      '<p class="muted">Use the fictional examples only. The PCN stays in this draft. A selected photo replaces other evidence for this member.</p>'+
-      '<div class="grid-form workflow-fields"><div class="field"><label for="'+prefix+'demo_pcn">PhilSys Card Number (PCN) <span class="opt">optional</span></label>'+
-      '<input class="input" id="'+prefix+'demo_pcn" data-demo-pcn type="text" inputmode="numeric" maxlength="19" autocomplete="off" aria-describedby="'+prefix+'pcn_help">'+
-      '<span class="hint" id="'+prefix+'pcn_help">Use 0000 0000 0000 0000 or 0000 0000 0000 0001. Spaces are optional.</span>'+
-      '<span class="err" id="'+prefix+'pcn_issue" role="status">Use one of the 16-digit fictional examples above.</span></div>'+
-      '<div class="field"><label for="'+prefix+'demo_id_photo">National ID photo (fictional sample) <span class="opt">optional</span></label>'+
-      '<input class="input" id="'+prefix+'demo_id_photo" type="file" accept=".svg,image/svg+xml" aria-describedby="'+prefix+'id_status">'+
-      '<span id="'+prefix+'id_status" role="status"></span></div></div>'+
-      '<div class="workflow-actions"><button class="btn sm" type="button" data-get-id>Get fictional National ID sample</button>'+
-      '<button class="btn sm" type="button" data-remove-id hidden>Remove National ID sample</button></div>'+
-      '<div class="national-demo-preview" hidden>'+H.sampleImage(W.sampleNationalId,'Fictional National ID sample')+'</div></div>';
-  }
-
-  function bindNationalId(card,prefix){
-    const panel=card.querySelector('[data-national-demo]');
-    if(!panel)return;
-    const memberId=card.dataset.memberId;
-    const availability=card.querySelector('[name="'+prefix+'nationalIdAvailability"]');
-    const pcn=panel.querySelector('[data-demo-pcn]'),file=panel.querySelector('input[type=file]');
-    const status=panel.querySelector('[id$=id_status]'),remove=panel.querySelector('[data-remove-id]');
-    const selected=()=>evidence.get(memberId)?.sample==='national-id';
-    const active=()=>W.nationalIdApplicable({nationalIdAvailability:availability.value});
-    let revision=0;
-    const show=(message='',invalid=false)=>{
-      panel.querySelector('.national-demo-preview').hidden=!selected();
-      remove.hidden=!selected();
-      status.textContent=message||(selected()?'Fictional National ID sample selected. Choose another sample to replace it.':'No National ID sample selected.');
-      status.classList.toggle('workflow-issue',invalid);
-      status.classList.toggle('muted',!invalid);
-      if(invalid)file.setAttribute('aria-invalid','true');
-      else file.removeAttribute('aria-invalid');
-    };
-    const validateNumber=()=>{
-      const number=pcn.value.trim().replace(/ /g,'');
-      const invalid=Boolean(pcn.value.trim())&&!/^0{15}[01]$/.test(number);
-      X.markField(pcn,invalid);
-      if(!invalid&&number)demoNumbers.set(memberId,pcn.value.trim());
-      else demoNumbers.delete(memberId);
-    };
-    const sync=()=>{
-      panel.hidden=!active();
-      if(!panel.hidden){show();return;}
-      revision++;pendingIdSamples.delete(memberId);
-      if(selected())discardDocument(memberId);
-      pcn.value='';file.value='';validateNumber();show();
-    };
-    availability.addEventListener('change',sync);
-    pcn.value=demoNumbers.get(memberId)||'';
-    pcn.addEventListener('input',validateNumber);
-    panel.querySelector('[data-get-id]').onclick=()=>H.downloadSample(W.sampleNationalId);
-    remove.onclick=()=>{
-      revision++;pendingIdSamples.delete(memberId);
-      if(selected())discardDocument(memberId);
-      file.value='';show();file.focus();
-    };
-    file.onchange=async()=>{
-      const input=file.files[0],turn=++revision;
-      file.value='';
-      if(!input){pendingIdSamples.delete(memberId);return;}
-      pendingIdSamples.add(memberId);
-      show('Checking fictional sample...');
-      let valid=false;
-      try{valid=await sampleMatches(input,W.sampleNationalId);}catch{valid=false;}
-      if(turn!==revision||!panel.isConnected)return;
-      pendingIdSamples.delete(memberId);
-      if(!valid){show('Choose only the provided fictional National ID sample.',true);return;}
-      evidence.set(memberId,{type:W.nationalIdEvidenceType,ready:true,sample:'national-id'});
-      show();
-    };
-    sync();
-  }
-
   function housePhotoMarkup(){
-    return H.section('Photo of the House (optional)','<div class="workflow-stack" id="housePhoto"><p class="muted">You may add the fictional house photo for barangay review. You can continue without a photo.</p>'+
-      '<div class="workflow-actions"><button class="btn sm" type="button" data-get-house-photo>Get fictional house photo</button></div>'+
-      '<div class="field"><label for="housePhotoFile">Fictional house photo</label><input class="input" id="housePhotoFile" type="file" accept=".svg,image/svg+xml" aria-describedby="housePhotoIssue"></div>'+
-      '<p class="workflow-issue" id="housePhotoIssue" role="status"></p><div data-house-photo-preview hidden>'+sampleImage()+'</div>'+
+    return H.section('Photo of the House (optional)','<div class="workflow-stack" id="housePhoto"><p class="muted">You may add a photo of your house to help staff find it. You can continue without one.</p>'+
+      '<div class="field"><label for="housePhotoFile">House photo (JPG or PNG)</label><input class="input" id="housePhotoFile" type="file" accept="image/jpeg,image/png" aria-describedby="housePhotoIssue"></div>'+
+      '<p class="workflow-issue" id="housePhotoIssue" role="status"></p><div data-house-photo-preview hidden></div>'+
       '<button type="button" class="btn sm" data-remove-house-photo hidden>Remove house photo</button></div>');
   }
   function bindHousePhoto(){
     const root=body.querySelector('#housePhoto'),input=root.querySelector('input'),issue=root.querySelector('#housePhotoIssue');
-    const remove=root.querySelector('[data-remove-house-photo]');
+    const remove=root.querySelector('[data-remove-house-photo]'),preview=root.querySelector('[data-house-photo-preview]');
     const show=()=>{
-      root.querySelector('[data-house-photo-preview]').hidden=!draft.housePhoto;
-      remove.hidden=!draft.housePhoto;
+      preview.hidden=remove.hidden=!draft.housePhoto;
+      preview.innerHTML=draft.housePhoto?'<img class="house-photo-preview" alt="The selected house photo" src="data:'+
+        H.value(draft.housePhoto.mime)+';base64,'+H.value(draft.housePhoto.content)+'">':'';
       issue.textContent=photoIssue;
       if(photoIssue) input.setAttribute('aria-invalid','true');else input.removeAttribute('aria-invalid');
     };
-    root.querySelector('[data-get-house-photo]').onclick=()=>H.downloadSample(W.sampleHousePhoto);
     remove.onclick=()=>{
       photoRevision++;photoPending=false;draft.housePhoto=undefined;photoIssue='';input.value='';show();input.focus();
     };
@@ -587,12 +481,15 @@
       const selected=input.files[0],turn=++photoRevision;
       draft.housePhoto=undefined;photoIssue='';photoPending=Boolean(selected);show();
       if(!selected)return;
-      let valid=false;
-      try{valid=await sampleMatches(selected,W.sampleHousePhoto);}catch{valid=false;}
+      let photo,problem='';
+      try{
+        if(selected.type==='application/pdf')throw Error('Choose a JPG or PNG picture.');
+        photo=await H.readUpload(selected);
+      }catch(error){problem=error.message;}
       if(turn!==photoRevision||!root.isConnected)return;
       photoPending=false;
-      if(valid)draft.housePhoto='fictional-house-sample';
-      else {input.value='';photoIssue='Choose only the provided fictional house photo.';}
+      if(photo)draft.housePhoto=photo;
+      else {input.value='';photoIssue=problem;}
       show();
     };
     show();
@@ -631,20 +528,20 @@
       type.disabled=!available||!purpose.value;
       file.disabled=!available||!type.value;
       const preview=root.querySelector('#samplePreview');
-      preview.hidden=!available||!current.ready;
-      preview.textContent=current.ready?'Fictional file selected. It will still need staff verification.':'';
-      root.querySelector('#removeSample').hidden=!available||!current.ready;
+      preview.hidden=!available||!current.file;
+      preview.textContent=current.file?'Selected file: '+current.file.name:'';
+      root.querySelector('#removeSample').hidden=!available||!current.file;
       add.disabled=!available||!documentReady({...current,owner:sampleMemberId})||sampleReadPending;
       add.textContent=editedDocuments.has(sampleMemberId)?'Save Document Changes':'Add Document';
       discard.hidden=!hasDocumentDraft(current);
-      list.innerHTML=savedDocuments.length?'<ul class="list">'+savedDocuments.map(({owner,type,ready},index)=>
-        '<li class="list-item"><div class="body"><b>'+H.value(type)+'</b><br>'+H.value(documentOwnerLabel(owner))+
-        '<br>'+attachmentLabel({ready})+'</div><div class="workflow-actions">'+
+      list.innerHTML=savedDocuments.length?'<ul class="list">'+savedDocuments.map((item,index)=>
+        '<li class="list-item"><div class="body"><b>'+H.value(item.type)+'</b><br>'+H.value(documentOwnerLabel(item.owner))+
+        '<br>'+attachmentLabel(item)+'</div><div class="workflow-actions">'+
         '<button type="button" class="btn sm" data-list-action="view" data-index="'+index+'">View</button>'+
         '<button type="button" class="btn sm" data-list-action="edit" data-index="'+index+'">Edit</button>'+
         '<button type="button" class="btn sm" data-list-action="remove" data-index="'+index+'">Remove</button></div></li>').join('')+'</ul>':'';
       list.hidden=!available||!savedDocuments.length;
-      const entries=available?savedDocuments.length:0,files=available?savedDocuments.filter(item=>item.ready).length:0;
+      const entries=available?savedDocuments.length:0,files=available?savedDocuments.filter(item=>item.file).length:0;
       root.querySelector('[data-sample-count]').textContent=entries+(entries===1?' document added':' documents added')+
         ' · '+files+(files===1?' file attached':' files attached');
       const pending=available?pendingDocuments():[];
@@ -686,9 +583,9 @@
       const index=Number(button?.dataset.index),item=savedDocuments[index];
       if(!item)return;
       if(button.dataset.listAction==='view'){
-        const sample=item.ready?(item.sample==='pdf'?W.sampleEvidencePdf:item.sample==='national-id'?W.sampleNationalId:W.sampleDocument):null;
-        X.modal({title:item.type,body:H.kv([['Document belongs to',documentOwnerLabel(item.owner)],['Purpose',W.evidencePurpose(item.type)]])+
-          H.evidencePreview(sample,'You reported this document without attaching a fictional sample.')});
+        if(item.file)BIMS.docFlow.previewAttachment(item.file);
+        else X.modal({title:item.type,body:H.kv([['Document belongs to',documentOwnerLabel(item.owner)],['Purpose',W.evidencePurpose(item.type)]])+
+          '<p>You listed this document without attaching a file.</p>',foot:'<button class="btn" data-close>Close</button>'});
         return;
       }
       if(button.dataset.listAction==='edit'){
@@ -702,25 +599,26 @@
       }
       clearFile();show();purpose.focus();
     };
-    root.querySelector('#downloadSample').onclick=()=>H.downloadSample(W.sampleDocument);
-    root.querySelector('[data-get-evidence-pdf]').onclick=()=>H.downloadSample(W.sampleEvidencePdf);
     root.querySelector('#removeSample').onclick=()=>{
-      clearFile();evidence.set(sampleMemberId,{...entry(),sample:undefined,ready:false});show();file.focus();
+      clearFile();evidence.set(sampleMemberId,{...entry(),file:undefined});show();file.focus();
     };
     file.onchange=async()=>{
       const selected=file.files[0],selectedOwner=sampleMemberId,revision=++sampleRevision;
       if(!selected)return;
       sampleReadPending=true;issue.textContent='';
-      const formats=[['pdf',W.sampleEvidencePdf],['national-id',W.sampleNationalId],['',W.sampleDocument]];
-      const [format,sample]=formats.find(([,sample])=>sample.name===selected.name)||[];
-      const member=draft.members.find(row=>row.draftMemberId===selectedOwner);
-      const eligible=format!=='national-id'||W.nationalIdDemoAvailable()&&type.value===W.nationalIdEvidenceType&&W.nationalIdApplicable(member);
-      let matches=false;
-      try{matches=Boolean(sample&&eligible&&await sampleMatches(selected,sample));}catch{}
+      let attachment,problem='';
+      try{
+        attachment=await H.readUpload(selected);
+        const others=[...savedDocuments.filter(item=>item!==editedDocuments.get(selectedOwner)),draft.housePhoto&&{file:draft.housePhoto}].filter(item=>item?.file);
+        if(others.length>=15)throw Error('You can attach up to 15 files. Bring the others to the barangay hall.');
+        if(others.reduce((sum,item)=>sum+item.file.bytes,attachment.bytes)>12*1024*1024)
+          throw Error('All files together can be up to 12 MB. Bring the others to the barangay hall.');
+      }catch(error){attachment=undefined;problem=error.message;}
       if(revision!==sampleRevision||!root.isConnected)return;
       sampleReadPending=false;
-      if(matches)evidence.set(selectedOwner,{...entry(),ready:true,sample:format});
-      else{file.value='';issue.textContent='Choose only a fictional sample provided by this prototype.';}
+      file.value='';
+      if(attachment)evidence.set(selectedOwner,{...entry(),file:attachment});
+      else issue.textContent=problem;
       show();
     };
     show();
@@ -740,7 +638,7 @@
         '<dl class="request-type-guide"><div><dt>Individual registration</dt><dd>Register one person who does not yet have a resident record.</dd></div>'+
         '<div><dt>Household registration</dt><dd>Submit shared household details and separate answers for each member.</dd></div>'+
         '<div><dt>Resident information update</dt><dd>Ask staff to change information in an existing resident record.</dd></div></dl>' +
-        '<div class="notice">Use fictional answers. This demo submission is saved to the XAMPP database.</div>';
+        '<div class="notice">Your submission is sent to the barangay for review.</div>';
       const type = body.querySelector('[name=type]');
       type.addEventListener('change', async event => {
         if (!draft.type || type.value === draft.type) return;
@@ -756,7 +654,6 @@
           householdIdentification:undefined,sharedSubmitter:undefined});
         savedSections.clear();
         clearDocuments();
-        demoNumbers.clear();
         sampleMemberId=draft.members[0].draftMemberId;
         photoIssue='';
         draw();
@@ -814,7 +711,7 @@
     } else {
       body.innerHTML = '<h2 tabindex="-1">Supporting documents and review</h2>' +
         H.section('Supporting Documents','<div id="supportingSample" class="workflow-stack">'+
-          '<p class="muted">Supporting documents are optional. Add each document you want staff to review. You can submit without uploading a file.</p>'+
+          '<p class="muted">Supporting documents are optional. Add each document you want staff to review, as a JPG, PNG or PDF. Only authorized staff can open your files. You can submit without uploading one.</p>'+
           H.fields([{n:'evidenceAvailability',l:'Do you have supporting documents?',t:'select',
             o:['Available','No document available','Waiting or not yet issued'],
             labels:{Available:'Yes, I have supporting documents','No document available':'No, I do not have documents right now',
@@ -828,15 +725,12 @@
           (draft.housingMode==='report'?'<option value="household">Household</option>':'')+'</select></div>'+
           H.fields([{n:'evidencePurpose',l:'Document purpose',t:'select',o:[...Object.keys(W.supportingExamples),'Other']},
             {n:'sampleType',l:'Document type',t:'select',o:W.supportingDocumentTypes}])+
-          '<div class="field"><label for="sampleFile">Fictional attachment (optional)</label><input class="input" type="file" id="sampleFile" accept=".txt,.svg,.pdf" aria-describedby="sampleIssue"></div></div>'+
+          '<div class="field"><label for="sampleFile">File (optional)</label><input class="input" type="file" id="sampleFile" accept="image/jpeg,image/png,application/pdf" aria-describedby="sampleIssue"></div></div>'+
           '<p class="small muted" data-current-document></p><p id="samplePreview" class="small muted" hidden></p>'+
           '<div class="workflow-actions"><button class="btn gold" type="button" data-add-document>Add Document</button>'+
           '<button class="btn" type="button" data-discard-document hidden>Discard Selection</button>'+
           '<button class="btn sm" type="button" id="removeSample" hidden>Remove attachment</button></div>'+
-          '<details class="small"><summary>Development only: fictional sample files</summary>'+
-          '<p class="small muted">Use fictional files here. Bring personal documents directly to staff.</p>'+
-          '<div class="workflow-actions"><button class="btn sm" type="button" id="downloadSample">Get fictional text sample</button>'+
-          '<button class="btn sm" type="button" data-get-evidence-pdf>Get fictional PDF sample</button></div></details></div>'+
+          '</div>'+
           '<p id="sampleIssue" role="status" class="workflow-issue"></p><p data-pending-documents role="status" class="muted"></p>'+
           '<div class="form-section"><h4>Added documents</h4><p data-sample-count role="status" class="muted"></p><div data-document-list></div></div></div>')+
         '<section class="form-section" aria-labelledby="answerReview"><h3 id="answerReview">Review your answers</h3>'+
@@ -848,7 +742,7 @@
           H.value('Resident '+(index+1))+
           (member.first?' &middot; '+H.value([member.first,member.last].filter(Boolean).join(' ')):'')+
           '</summary>'+answered(memberGroups(),member)+'</details>').join('') + (draft.housingMode==='report' ? answered(housingGroups(),draft.housing) : H.kv([['Housing response',W.housingModeLabels[draft.housingMode]]])) +
-        (!updating()&&draft.housingMode==='report'?H.kv([['Photo of the house',draft.housePhoto?'Fictional photo attached — pending review':'Not provided']]):'')+
+        (!updating()&&draft.housingMode==='report'?H.kv([['Photo of the house',draft.housePhoto?'Photo attached':'Not provided']]):'')+
         '<label class="check"><input type="checkbox" id="declare" required' + (draft.declared ? ' checked' : '') +
         '><span>I confirm the answers are accurate to the best of my knowledge, I am authorized to share answers about other members, and I understand that staff will verify this submission.</span></label></section>';
     }
@@ -861,7 +755,6 @@
   back.onclick = () => {
     if(sampleReadPending){sampleRevision++;sampleReadPending=false;}
     if(photoPending){photoRevision++;photoPending=false;}
-    pendingIdSamples.clear();
     capture();
     step--;
     draw(true);
@@ -872,14 +765,13 @@
 
   form.onsubmit = event => {
     event.preventDefault();
-    if (submitted||documentConfirmation) return;
+    if (submitted||sending||documentConfirmation) return;
     try {
       capture();
       const validation = validateStep();
       showStepValidation(validation, true);
       if (validation.message) return;
-      if(photoPending){H.issue(form,'Wait for the fictional house photo check to finish.');return;}
-      if(pendingIdSamples.size){H.issue(form,'Wait for the fictional National ID sample check to finish.');return;}
+      if(photoPending){H.issue(form,'Wait until the house photo is ready.');return;}
       if (step < steps.length - 1) {
         if (step === 0 && draft.type !== 'Household registration') draft.members = draft.members.slice(0, 1);
         step++;
@@ -887,7 +779,7 @@
         return;
       }
 
-      if(sampleReadPending){H.issue(form,'Wait for the fictional sample check to finish.');return;}
+      if(sampleReadPending){H.issue(form,'Wait until the selected file is ready.');return;}
       const pending=documentsAnswer==='Available'?pendingDocuments():[];
       if(pending.length){
         confirmDocumentDrafts(pending);
@@ -904,7 +796,19 @@
         ...(item.owner===householdSample?{owner:householdSample}:{memberId:item.owner}),
         availability:'Available',purpose:W.evidencePurpose(item.type),type:item.type
       })):documentsAnswer?[{memberId:draft.members[0].draftMemberId,availability:documentsAnswer}]:[];
-      showConfirmation(W.submitRegistration({...draft,intentId,enhanced:true,update,evidenceDeclarations}));
+      // Sending files can take a moment and blocks the page, so show it first.
+      sending=true;
+      next.textContent='Sending…';
+      setTimeout(()=>{
+        sending=false;
+        try{showConfirmation(W.submitRegistration({...draft,intentId,enhanced:true,update,evidenceDeclarations}));}
+        catch(error){
+          next.disabled=false;
+          next.textContent='Submit for review';
+          H.issue(form,error.message);
+          body.querySelector('h2')?.focus();
+        }
+      },50);
     } catch (error) {
       if (!submitted) next.disabled = false;
       H.issue(form, error.message);

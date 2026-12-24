@@ -1,4 +1,5 @@
-/* Browser-session workflow adapter. Replace with authenticated API calls during backend integration. */
+/* Record workflows. Staff data is shared through BIMS.api.shared; the server checks every
+   save again. Public pages keep the visitor's own drafts and receipts in this browser tab. */
 (function () {
   const { data: D, util: U } = BIMS;
   const key = 'bims-workspace-v2:' + D.BARANGAY.code + ':' + D.BARANGAY.name;
@@ -18,12 +19,9 @@
     'genderidentity','sexualorientation','lgbtq','lgbtqidentity','identitydemo']);
   const confidentialIdKey=key=>/^(?:pcn|psn|philsysnumber|philsyscardnumber|nationalidnumber)$/.test(key.toLowerCase().replace(/[^a-z]/g,''));
   const identityKey = key => identityKeys.has(key.toLowerCase().replace(/[^a-z]/g,''));
-  // Prototype demo parts (fictional National ID sample, identity preview) were limited to
-  // localhost. They now run on any host (GitHub Pages, artifact preview) so reviewers see the
-  // full form. Sensitive collection still stays off unless config.js turns it on.
+  // Sensitive identity questions stay off unless config.js turns them on.
   const isLocalDemo = () => ['http:','https:','file:'].includes(window.location?.protocol);
-  const identityPreviewFields = () => isLocalDemo()&&!identityDemoEnabled() ? demoIdentityFields.map(field=>({...field,restricted:undefined,optional:true})) : [];
-  const identityDemoEnabled = () => isLocalDemo() && window.BIMS_CONFIG?.demo?.sensitiveIdentityCollection === true;
+  const identityDemoEnabled = () => isLocalDemo() && window.BIMS_CONFIG?.identity?.collect === true;
   const formChoices = window.BIMS_CONFIG?.formChoices || {};
   const extraChoices = key => Array.isArray(formChoices[key])
     ? formChoices[key].filter(value=>typeof value==='string').map(value=>value.trim()).filter(value=>value&&!/[|;]/.test(value)) : [];
@@ -805,7 +803,7 @@
     }
     if(!existingSource)groups.unshift(['Person submitting this information',intake?publicSubmitterFields:submitterFields]);
     if (type === 'New registration' && identityDemoEnabled()) {
-      groups.push(['Voluntary identity (fictional demo only)',demoIdentityFields.map(field=>({
+      groups.push(['Voluntary identity (optional)',demoIdentityFields.map(field=>({
         ...field, when:values=>adultOnReferenceDate(values)&&conditionMatches(field,values),
         depends:['dob',...(field.when?[field.when[0]]:[])]
       }))]);
@@ -899,10 +897,13 @@
   const csvFields = ['source_reference','source_record_id',...migrationReferences.map(f=>f.n),...staffFields.map(x=>x.n)];
   const baseOccupancies=D.properties.filter(p=>p.household).map(p=>({id:'OCC-'+p.id,dwelling:p.id,household:p.household,tenure:p.occupancy,landlord:p.occupancy==='Rented'?p.owner:'',start:D.rentals.find(r=>r.property===p.id&&r.status==='Current')?.moveIn||'',end:''}));
   const blank = () => ({requests:[],records:{},groups:[],visits:[],batches:[],families:{},dwellings:{},households:{},occupancies:structuredClone(baseOccupancies),membershipHistory:[],documents:{},lifeEvents:{},businesses:{},users:{},audit:[],aliases:{},censusYears:[{year:2027,status:'Draft',assignments:{}}],censusLedger:[],identityMerges:[]});
+  const normalizeState = saved => ({requestAccess:{},documentConfigurations:{},...blank(),...saved});
   function read() {
-    const raw=sessionStorage.getItem(key);
-    const live=window.__BIMS_LIVE_WORKSPACE_STATE__;
-    return {requestAccess:{},documentConfigurations:{},...blank(),...(live||raw?JSON.parse(JSON.stringify(live||JSON.parse(raw))):{})};
+    const shared=BIMS.api?.shared;
+    if(shared)return shared.read(normalizeState);
+    const raw=sessionStorage.getItem(key),saved=raw?JSON.parse(raw):{},settings=BIMS.api?.publicSettings;
+    return normalizeState(settings?{...saved,...(settings.censusYears.length?{censusYears:settings.censusYears}:{}),
+      documentConfigurations:{...saved.documentConfigurations,...settings.documentConfigurations}}:saved);
   }
   const isoToday = () => U.iso(new Date());
   const philippineDateFormat = new Intl.DateTimeFormat('en-PH', {
@@ -951,22 +952,15 @@
   function log(s,action,record,reason='',residentId='') {
     s.audit.unshift({t:new Date().toISOString(),user:actor(),action,record,reason,residentId,result:'Recorded',ip:'—',kind:'edit'});
   }
-  function commit(fn,state=read()) {
+  function commit(fn,state) {
+    if(BIMS.api?.shared)return BIMS.api.shared.commit(fn,normalizeState);
+    state??=read();
     const result = fn(state);
-    const saved = JSON.stringify(state);
     try {
-      sessionStorage.setItem(key,saved);
+      sessionStorage.setItem(key,JSON.stringify(state));
     } catch (error) {
       if (!['QuotaExceededError','SecurityError'].includes(error.name)) throw error;
       throw Error('Could not save in this browser tab. Keep this tab open and try again if browser storage becomes available.');
-    }
-    try {
-      if(BIMS.api?.saveWorkspaceState) {
-        BIMS.api.saveWorkspaceState(state);
-        window.__BIMS_LIVE_WORKSPACE_STATE__=state;
-      }
-    } catch (error) {
-      console.warn('[BIMS] Database workspace save failed; browser storage remains available.', error);
     }
     return result;
   }
@@ -1008,35 +1002,44 @@
     return fields;
   }
   function commitShared(fn) {
-    return commit(state=>{
-      const before = identityFootprint(state);
+    return commit((state,access)=>{
+      // Compare what the action used with how it was; the rest cannot have changed.
+      const original = access?.before || JSON.parse(JSON.stringify(state));
       const collections = ['censusYears','censusLedger','visits','requests','aliases','identityMerges','requestAccess','documentConfigurations'];
-      const originals = collections.map(name=>JSON.stringify(state[name]));
-      const documentsBefore=JSON.stringify(state.documents);
-      const usersBefore=JSON.stringify(state.users);
-      const lifeEventsBefore=JSON.stringify(state.lifeEvents);
       const protectedStatus=status=>['Deceased','Transferred'].includes(status);
       const lifeFields=['deathDate','residencyEndedOn','lifeStatusEvent'];
-      const previousRecords=new Map(Object.values(state.records).map(record=>[record.id,
-        {status:record.status,...Object.fromEntries(lifeFields.map(field=>[field,record[field]]))}]));
       const result = fn(state);
-      const after = identityFootprint(state);
+      const altered = {}, prior = {};
+      for (const name of Object.keys(state)) {
+        if (access&&Object.hasOwn(original,name)&&!access.used.has(name)) continue; // before reading it, which would copy it
+        const now=state[name], old=original[name];
+        if (JSON.stringify(now)===JSON.stringify(old)) continue;
+        const byId=[now,old].every(value=>value&&typeof value==='object'&&!Array.isArray(value));
+        if (!byId) { altered[name]=now; prior[name]=old; continue; }
+        const ids=[...new Set([...Object.keys(old),...Object.keys(now)])].filter(key=>JSON.stringify(old[key])!==JSON.stringify(now[key]));
+        const only=source=>Object.fromEntries(ids.filter(key=>Object.hasOwn(source,key)).map(key=>[key,source[key]]));
+        altered[name]=only(now); prior[name]=only(old);
+      }
+      const changed = name=>Object.hasOwn(altered,name)||!Object.hasOwn(state,name);
+      const before = identityFootprint(prior), after = identityFootprint(altered);
+      const previousRecords=new Map(Object.values(prior.records||{}).map(record=>[record.id,
+        {status:record.status,...Object.fromEntries(lifeFields.map(field=>[field,record[field]]))}]));
       if (before.size!==after.size || [...before].some(([path,value])=>after.get(path)!==value)) {
         throw Error('Sensitive identity answers cannot be changed through shared record edits.');
       }
-      if (collections.some((name,index)=>JSON.stringify(state[name])!==originals[index])) {
+      if (collections.some(changed)) {
         throw Error('Use the authorized registration or Census workflow to change these records.');
       }
-      if(JSON.stringify(state.documents)!==documentsBefore){
-        const prior=JSON.parse(documentsBefore);
-        const ids=new Set([...Object.keys(prior),...Object.keys(state.documents)]);
-        if([...ids].some(id=>prior[id]?.publicReference!==state.documents[id]?.publicReference||
-          (prior[id]?.publicReference&&prior[id]?.intentId!==state.documents[id]?.intentId)))
+      if(changed('documents')){
+        const previous=original.documents;
+        const ids=new Set([...Object.keys(previous),...Object.keys(state.documents)]);
+        if([...ids].some(id=>previous[id]?.publicReference!==state.documents[id]?.publicReference||
+          (previous[id]?.publicReference&&previous[id]?.intentId!==state.documents[id]?.intentId)))
           throw Error('Use public document intake to issue or recover a public reference.');
         throw Error('Use the authorized document request workflow to change these records.');
       }
-      if (JSON.stringify(state.users)!==usersBefore) throw Error('Use the authorized staff account workflow to change permissions.');
-      if (lifeEventsBefore!==JSON.stringify(state.lifeEvents)||Object.values(state.records).some(record=>{
+      if (changed('users')) throw Error('Use the authorized staff account workflow to change permissions.');
+      if (changed('lifeEvents')||Object.values(altered.records||{}).some(record=>{
         const prior=previousRecords.get(record.id)||U.byId[record.id];
         return record.status!==prior?.status&&(protectedStatus(record.status)||protectedStatus(prior?.status))||
           lifeFields.some(field=>record[field]!==prior?.[field]);
@@ -2019,36 +2022,18 @@ function setCensusChannel(cycleKey,channel,open,{confirmed,reason,dates,expected
     return {...(contactIntake?contactSource(values):{values}),submitter};
   }
 
-  const sampleDocument = Object.freeze({
-    name:'bims-fictional-evidence.txt', mime:'text/plain',
-    content:'BIMS FICTIONAL SAMPLE\nThis document contains no personal information and is for interface testing only.\n'
-  });
-  const sampleEvidencePdf=(()=>{
-    const title='BIMS FICTIONAL SUPPORTING DOCUMENT';
-    const note='For interface testing only. Contains no personal information.';
-    const stream='BT /F1 16 Tf 50 740 Td ('+title+') Tj 0 -26 Td /F1 11 Tf ('+note+') Tj ET\n';
-    const objects=['<< /Type /Catalog /Pages 2 0 R >>','<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
-      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>',
-      '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>','<< /Length '+stream.length+' >>\nstream\n'+stream+'endstream'];
-    let content='%PDF-1.4\n';
-    const offsets=objects.map((object,index)=>{
-      const offset=content.length;
-      content+=(index+1)+' 0 obj\n'+object+'\nendobj\n';
-      return offset;
-    });
-    const xref=content.length;
-    content+='xref\n0 6\n0000000000 65535 f \n'+offsets.map(offset=>String(offset).padStart(10,'0')+' 00000 n \n').join('')+
-      'trailer\n<< /Root 1 0 R /Size 6 >>\nstartxref\n'+xref+'\n%%EOF\n';
-    return Object.freeze({name:'bims-fictional-evidence.pdf',mime:'application/pdf',content,preview:Object.freeze({title,note})});
-  })();
-  const sampleHousePhoto=Object.freeze({
-    name:'bims-fictional-house.svg',mime:'image/svg+xml',
-    content:'<svg xmlns="http://www.w3.org/2000/svg" width="240" height="140" viewBox="0 0 240 140"><rect width="240" height="140" fill="#ebf4f7"/><path d="M35 67 120 22l85 45v55H35z" fill="#20455d"/><rect x="104" y="75" width="32" height="47" fill="#dca248"/><text x="120" y="135" text-anchor="middle" font-size="11">FICTIONAL DWELLING SAMPLE</text></svg>'
-  });
-  const sampleNationalId=Object.freeze({
-    name:'bims-fictional-national-id.svg',mime:'image/svg+xml',
-    content:'<svg xmlns="http://www.w3.org/2000/svg" width="360" height="188" viewBox="0 0 360 188"><rect width="360" height="188" rx="12" fill="#ebf4f7"/><path d="M0 90H360V0H0Z" fill="#20455d"/><circle cx="52" cy="132" r="19" fill="#dca248"/><text x="180" y="52" text-anchor="middle" fill="white" font-family="sans-serif" font-size="23">FICTIONAL ID SAMPLE</text><text x="198" y="139" text-anchor="middle" fill="#20455d" font-family="sans-serif" font-size="14">NOT VALID FOR IDENTIFICATION</text></svg>'
-  });
+  // Contents of files not yet sent, by document ID. They stay in memory, never in browser storage.
+  const pendingFiles=new Map();
+  function uploadedFile(value) {
+    if(!value||!['image/jpeg','image/png','application/pdf'].includes(value.mime)||!text(value.name)||
+      typeof value.content!=='string'||!value.content)throw Error('Attach the selected file again.');
+    return {name:text(value.name),mime:value.mime,bytes:value.bytes,content:value.content};
+  }
+  function keepForSending(documentId,{content,...file}) {
+    pendingFiles.set(documentId,content);
+    return file;
+  }
+  const fileMark=file=>file?file.name+'|'+file.bytes:'';
   const nationalIdEvidenceType='National ID or Digital National ID';
   const nationalIdApplicable=member=>member?.nationalIdAvailability==='National ID available';
   const supportingExamples = Object.freeze({
@@ -2060,7 +2045,7 @@ function setCensusChannel(cycleKey,channel,open,{confirmed,reason,dates,expected
   });
   const evidenceAvailability=['Available','Waiting or not yet issued','No document available','Not sure'];
   const evidencePurpose=type=>Object.entries(supportingExamples).find(([,types])=>types.includes(type))?.[0]||
-    ({'Identity evidence (sample)':'Identity','Residency evidence (sample)':'Residency','Other evidence (sample)':'Other'})[type];
+    ({'Other identity document':'Identity','Other residency document':'Residency','Other supporting document':'Other'})[type];
   const programEvidence={
     [nationalIdEvidenceType]:member=>!nationalIdUnavailable(member),
     '4Ps supporting document':(member,housing)=>housing.fourPs==='Yes',
@@ -2073,7 +2058,7 @@ function setCensusChannel(cycleKey,channel,open,{confirmed,reason,dates,expected
     const household=owner==='household';
     if(household){
       if(housingMode!=='report'||!(isProgramEvidence(type)||income||supportingExamples.Residency.includes(type)
-        ||type==='Residency evidence (sample)'))return false;
+        ||type==='Other residency document'))return false;
       if(income&&!exposedChoice(housing.householdIncome))return false;
     } else {
       if(!member||isProgramEvidence(type))return false;
@@ -2083,27 +2068,18 @@ function setCensusChannel(cycleKey,channel,open,{confirmed,reason,dates,expected
     }
     return !programEvidence[type]||programEvidence[type](member,housing);
   }
-  function registrationSamples(attachment,attachments,members,housing,context) {
-    if(attachment!=null&&attachments?.length)throw Error('Use one evidence submission format per request.');
-    const legacy=cleanSampleAttachment(attachment,members.length);
+  function registrationSamples(attachments,members,housing,context) {
     const ids=new Map(members.map((member,index)=>[member.draftMemberId,index]));
-    if(attachments!=null&&!Array.isArray(attachments))throw Error('Select fictional sample evidence for a current household member.');
+    if(attachments!=null&&!Array.isArray(attachments))throw Error('Select supporting documents for a current household member.');
     return [
-      ...(legacy?[legacy]:[]),
       ...(attachments||[]).map(value=>{
         const household=value?.owner==='household';
         const owner=household?'household':value?.memberId;
-        if(!value||Object.keys(value).some(key=>!['type',household?'owner':'memberId','sample'].includes(key))||
+        if(!value||Object.keys(value).some(key=>!['type',household?'owner':'memberId','file'].includes(key))||
             !supportingDocumentTypes.includes(value.type)||!household&&!ids.has(owner)){
-          throw Error('Select a fictional sample type and a current household member.');
+          throw Error('Select a document type and a current household member.');
         }
-        const member=ids.get(owner);
-        const sample=value.sample;
-        if(Object.hasOwn(value,'sample')&&(!['national-id','pdf','none'].includes(sample)||
-          sample==='national-id'&&(!isLocalDemo()||household||value.type!==nationalIdEvidenceType||!nationalIdApplicable(members[member])))){
-          throw Error('The fictional National ID sample requires an applicable National ID response for that member.');
-        }
-        return {type:value.type,...(household?{owner}:{member}),...(sample?{sample}:{})};
+        return {type:value.type,...(household?{owner}:{member:ids.get(owner)}),...(value.file?{file:uploadedFile(value.file)}:{})};
       })
     ].map(entry=>{
       const member=members[entry.member];
@@ -2168,7 +2144,7 @@ function setCensusChannel(cycleKey,channel,open,{confirmed,reason,dates,expected
     const link=visit.housingReviews?.at(-1);
     return {id:visit.housePhoto.id,household:link?.household||'',dwelling:link?.dwelling||''};
   }
-  const supportingDocumentTypes=Object.freeze(['Identity evidence (sample)','Residency evidence (sample)','Other evidence (sample)',...Object.values(supportingExamples).flat()]);
+  const supportingDocumentTypes=Object.freeze(['Other identity document','Other residency document','Other supporting document',...Object.values(supportingExamples).flat()]);
   const documentStatuses = Object.freeze(['Pending Verification','Under Review','Verified','Invalid','Replacement Required']);
   const reviewMethods = Object.freeze(['Authorized existing records','Personal appearance','Household enumeration','Supporting document','Other authorized method']);
   const verificationSections = Object.freeze({
@@ -2181,7 +2157,7 @@ function setCensusChannel(cycleKey,channel,open,{confirmed,reason,dates,expected
   const decisionQueue = item => ['Pending Review','On Hold'].includes(item.status);
   const memberEvidence=item=>[item?.supportingDocument,...(item?.additionalSupportingDocuments||[])].filter(Boolean);
   const householdEvidence=visit=>[visit?.householdEvidence,...(visit?.additionalHouseholdEvidence||[])].filter(Boolean);
-  const hasEvidenceFile=document=>document.sample!=='none';
+  const hasEvidenceFile=document=>Boolean(document?.file);
   function canAccessEvidence(item,state,output=false) {
     if(!item||!canViewDocuments())return false;
     const target=item.residentId||item.verificationTargetId;
@@ -2205,25 +2181,15 @@ function setCensusChannel(cycleKey,channel,open,{confirmed,reason,dates,expected
       for(const document of householdEvidence(visit))entries.push({document,owner:'Household',scope:'household'});
       if(visit.housePhoto){
         const links=visit.housingReviews?.at(-1);
-        entries.push({document:{...visit.housePhoto,sample:visit.housePhoto.sample||'house-photo',history:[]},
+        entries.push({document:{...visit.housePhoto,history:[]},
           owner:links?.dwelling?'Dwelling '+links.dwelling:'Reported dwelling',scope:'dwelling'});
       }
     }
     return entries.map(entry=>({...entry,
-      reviewable:reviewable&&entry.scope!=='dwelling'&&Boolean(evidenceSample(entry.document)),
+      reviewable:reviewable&&entry.scope!=='dwelling'&&hasEvidenceFile(entry.document),
       document:visible?entry.document:{...entry.document,history:[]}}));
   }
 
-  function cleanSampleAttachment(attachment,count) {
-    if (attachment==null) return null;
-    if (typeof attachment!=='object'||Array.isArray(attachment)||
-        Object.keys(attachment).some(key=>!['type','member'].includes(key))||
-        !supportingDocumentTypes.includes(attachment.type)||
-        !Number.isInteger(attachment.member)||attachment.member<0||attachment.member>=count) {
-      throw Error('Select a fictional sample type and a current household member.');
-    }
-    return {type:attachment.type,member:attachment.member};
-  }
   function documentForSubmission(requestId) {
     return submissionEvidence(requestId).find(entry=>entry.scope==='member')?.document||null;
   }
@@ -2244,30 +2210,13 @@ function setCensusChannel(cycleKey,channel,open,{confirmed,reason,dates,expected
   }
   function canReviewDocuments(item,state,documentId) {
     if(documentId)return Boolean(item&&submissionEvidence(item.id,state).some(entry=>entry.document.id===documentId&&entry.reviewable));
-    return canAccessEvidence(item,state)&&memberEvidence(item).some(evidenceSample)&&canReviewEvidence(item,state);
+    return canAccessEvidence(item,state)&&memberEvidence(item).some(hasEvidenceFile)&&canReviewEvidence(item,state);
   }
-  function supportingSampleForSubmission(requestId,documentId,output=false) {
-    if(output&&!BIMS.ui?.can(documentPermissions.download))return null;
-    const entries=submissionEvidence(requestId,read(),output);
-    const document=(documentId?entries.find(entry=>entry.document.id===documentId):
-      entries.find(entry=>entry.scope==='member'))?.document;
-    if(!document)return null;
-    const sample=evidenceSample(document);
-    if(sample===sampleEvidencePdf&&!output)return {name:sample.name,mime:sample.mime,preview:sample.preview};
-    return sample;
-  }
-  function evidenceSample(document) {
-    if(!document||!hasEvidenceFile(document))return null;
-    const samples={'national-id':sampleNationalId,pdf:sampleEvidencePdf,'house-photo':sampleHousePhoto};
-    return Object.hasOwn(samples,document.sample)?samples[document.sample]:!document.sample?sampleDocument:null;
-  }
-  function previewSupportingDocument(requestId) {
-    return supportingSampleForSubmission(requestId)?.content||null;
-  }
-  function downloadSupportingDocument(requestId,documentId) {
-    const sample=supportingSampleForSubmission(requestId,documentId,true);
-    if(!sample)throw Error('Supporting document download permission required.');
-    return sample;
+  /** The file of one supporting document with its content, or null when it may not be opened. */
+  function supportingFile(requestId,documentId,download=false) {
+    if(download&&!BIMS.ui?.can(documentPermissions.download))return null;
+    const file=submissionEvidence(requestId,read(),download).find(entry=>entry.document.id===documentId)?.document.file;
+    return file?{...file,content:BIMS.api.submissionFile(requestId,documentId,download)}:null;
   }
   function reviewSupportingDocument(requestId,{status,method,findings,expectedStatus,expectedRevision,documentId}={}) {
     return commit(state=>{
@@ -2276,7 +2225,7 @@ function setCensusChannel(cycleKey,channel,open,{confirmed,reason,dates,expected
       checkCensusSourceReview(state,item);
       const visit=state.visits.find(row=>row.id===item.source?.visit);
       const document=documentId?[...memberEvidence(item),...householdEvidence(visit)].find(entry=>entry.id===documentId):item.supportingDocument;
-      if(!evidenceSample(document))throw Error('Select an available supporting document for this submission.');
+      if(!hasEvidenceFile(document))throw Error('Select an available supporting document for this submission.');
       const allowed=document.status==='Under Review' ? ['Verified','Invalid','Replacement Required'] : ['Under Review'];
       if (document.status!==expectedStatus||(document.history?.length||0)!==expectedRevision||!allowed.includes(status)) throw Error('Select an allowed document status for the current review.');
       const event={...documentedCheck(status,method,findings),previousStatus:document.status,
@@ -2415,7 +2364,7 @@ function setCensusChannel(cycleKey,channel,open,{confirmed,reason,dates,expected
     if(!validRegistrationIntent(intentId))return null;
     const state=read();
     const visit=registrationByIntent(state,intentId);
-    return visit?registrationResult(visit,registrationRows(state,visit),state):null;
+    return visit&&!visit.unsent?registrationResult(visit,registrationRows(state,visit),state):null;
   }
   function residentPublicRequest(state,visit,byId=new Map(state.requests.map(row=>[row.id,row]))) {
     const rows=(visit.memberIds||[]).map(id=>byId.get(id));
@@ -2472,20 +2421,13 @@ function setCensusChannel(cycleKey,channel,open,{confirmed,reason,dates,expected
       ...(ready?{pickupDate:doc.pickup?.date,pickupGuidance:'Bring your request reference to the barangay hall. Staff will check any remaining requirements before release.'}:{})};
   }
   const validTrackingReference=reference=>/^[A-Z0-9][A-Z0-9-]{0,79}$/.test(reference);
+  const serverRequest=reference=>/^(?:REG|HREG|UPD|DOC)-/.test(reference)&&Boolean(BIMS.api?.requestStatus);
   function trackPublicRequest(input) {
     const reference=normalizeReference(input);
     if(!validTrackingReference(reference))return {result:'invalid'};
-    if(/^[0-9A-F]{24}$/.test(reference)&&BIMS.api?.getPublicDocumentStatus){
-      try{
-        const row=BIMS.api.getPublicDocumentStatus(reference);
-        const statuses={pending:'Submitted',requirements_missing:'Needs Correction',in_review:'Under Review',
-          approved:'Approved',ready_for_pickup:'Ready for Pickup',released:'Released',rejected:'Rejected',cancelled:'Cancelled'};
-        return {result:'found',summary:{reference,type:row.type||'Document request',
-          date:(row.updated_at||'').slice(0,10),status:statuses[row.status]||row.status||'Unavailable',
-          statusDate:(row.updated_at||'').slice(0,10),hasPin:true}};
-      }catch(error){
-        if(String(error.message||'').toLowerCase().includes('not found'))return {result:'unavailable'};
-      }
+    if(serverRequest(reference)){
+      const summary=BIMS.api.requestStatus(reference);
+      return summary?{result:'found',summary}:{result:'unavailable'};
     }
     const state=read();
     const request=findPublicRequest(state,reference);
@@ -2495,7 +2437,19 @@ function setCensusChannel(cycleKey,channel,open,{confirmed,reason,dates,expected
   const privateSessionKey=key+':private-request';
   const privateAttemptsKey=key+':private-request-attempts';
   const sessionValue=name=>JSON.parse(sessionStorage.getItem(name)||'null');
-  const leavePrivateRequest=()=>sessionStorage.removeItem(privateSessionKey);
+  function leavePrivateRequest() {
+    if(serverRequest(sessionValue(privateSessionKey)?.reference||''))BIMS.api.leaveRequest();
+    sessionStorage.removeItem(privateSessionKey);
+  }
+  // A registration's private details stay on the server; they are never kept in the browser.
+  function privateState(reference) {
+    const state=read();
+    if(!serverRequest(reference)||!hasPrivateRequestSession(reference))return state;
+    const view=BIMS.api.privateRequest(reference);
+    if(view?.document)return {...state,visits:[],requests:[],documents:{[view.document.id]:view.document},requestAccess:{[reference]:{version:1}}};
+    return view?{...state,visits:[view.visit],requests:view.requests,records:view.records,aliases:{},requestAccess:{[reference]:{version:1}}}:
+      {...state,visits:[],requests:[],documents:{},requestAccess:{}};
+  }
   const hasPrivateRequestSession=input=>sessionValue(privateSessionKey)?.reference===normalizeReference(input);
   function activePrivateRequest(state,input) {
     const session=sessionValue(privateSessionKey);
@@ -2510,7 +2464,7 @@ function setCensusChannel(cycleKey,channel,open,{confirmed,reason,dates,expected
       ...(ready?{
         pickup:{date:doc.pickup?.date,location:doc.pickup?.location||D.PICKUP.location,hours:doc.pickup?.hours||D.PICKUP.hours,
           ...(doc.pickup?.note?{notice:doc.pickup.note}:{}),
-          fee:doc.payment?.status==='Paid'?'Paid':doc.payment?.status==='Exempt'?'Exempt':doc.fee?'PHP '+doc.fee+' (sample amount due)':'No fee'}
+          fee:doc.payment?.status==='Paid'?'Paid':doc.payment?.status==='Exempt'?'Exempt':doc.fee?'PHP '+doc.fee+' (amount due)':'No fee'}
       }:{})};
   }
   function openPrivateRequest(input,credential) {
@@ -2519,16 +2473,10 @@ function setCensusChannel(cycleKey,channel,open,{confirmed,reason,dates,expected
     const attempts=sessionValue(privateAttemptsKey);
     if(attempts?.until>now)return {result:'limited'};
     leavePrivateRequest();
-    if(/^[0-9A-F]{24}$/.test(reference)&&BIMS.api?.verifyPublicDocumentPin){
-      try{
-        BIMS.api.verifyPublicDocumentPin(reference,candidate);
-        sessionStorage.removeItem(privateAttemptsKey);
-        sessionStorage.setItem(privateSessionKey,JSON.stringify({reference,version:1,until:now+15*60*1000}));
-        return {result:'private',reference};
-      }catch(error){
-        if(String(error.message||'').toLowerCase().includes('denied')){}
-        else throw error;
-      }
+    if(serverRequest(reference)){
+      const result=/^\d{6}$/.test(candidate)?BIMS.api.verifyRequest(reference,candidate):'denied';
+      if(result==='private')sessionStorage.setItem(privateSessionKey,JSON.stringify({reference,version:1,until:now+15*60*1000}));
+      return result==='private'?{result,reference}:{result};
     }
     const state=read();
     const request=validTrackingReference(reference)?findPublicRequest(state,reference):null;
@@ -2548,21 +2496,7 @@ function setCensusChannel(cycleKey,channel,open,{confirmed,reason,dates,expected
     return {result:count>=5?'limited':'denied'};
   }
   function privateRequestDetails(reference) {
-    if(/^[0-9A-F]{24}$/.test(reference)&&BIMS.api?.getPublicDocumentStatus){
-      try{
-        const row=BIMS.api.getPublicDocumentStatus(reference);
-        const statuses={pending:'Submitted',requirements_missing:'Needs Correction',in_review:'Under Review',
-          approved:'Approved',ready_for_pickup:'Ready for Pickup',released:'Released',rejected:'Rejected',cancelled:'Cancelled'};
-        const session=sessionValue(privateSessionKey);
-        return {summary:{reference,type:row.type||'Document request',date:(row.updated_at||'').slice(0,10),
-          status:statuses[row.status]||row.status||'Unavailable',statusDate:(row.updated_at||'').slice(0,10),hasPin:true},
-          expiresAt:session?.until||Date.now()+15*60*1000,document:null,corrections:[]};
-      }catch(error){
-        if(String(error.message||'').toLowerCase().includes('not found'))return null;
-        throw error;
-      }
-    }
-    const state=read(),request=activePrivateRequest(state,reference);
+    const state=privateState(reference),request=activePrivateRequest(state,reference);
     if(!request)return null;
     const summary=publicSummary(request,state);
     const expiresAt=sessionValue(privateSessionKey).until;
@@ -2698,7 +2632,7 @@ function setCensusChannel(cycleKey,channel,open,{confirmed,reason,dates,expected
     if(!validRegistrationIntent(intentId))return null;
     const state=read();
     const doc=Object.values(state.documents).find(row=>row.publicReference&&row.intentId===intentId);
-    if(!doc)return null;
+    if(!doc||doc.unsent)return null;
     const {type,date,fee,publicReference}=doc;
     return {...credentialReceipt(state,publicReference),type,date,fee};
   }
@@ -2717,7 +2651,7 @@ function setCensusChannel(cycleKey,channel,open,{confirmed,reason,dates,expected
     const types={'image/jpeg':/\.jpe?g$/i,'image/png':/\.png$/i,'application/pdf':/\.pdf$/i};
     if(!Object.hasOwn(types,mime)||!types[mime].test(name)||name.length>120||/[\\/\u0000-\u001f]/.test(name)||
       typeof encoded!=='string'||encoded.length>Math.ceil(maximumDocumentEvidenceBytes/3)*4||
-      !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded))throw Error('Select a fictional JPG, PNG or PDF up to 512 KB.');
+      !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded))throw Error('Select a JPG, PNG or PDF of up to 512 KB.');
     let data;
     try { data=atob(encoded); } catch { throw Error('The selected file is unreadable.'); }
     const matches=mime==='image/jpeg'?data.startsWith('\xff\xd8\xff')&&data.endsWith('\xff\xd9'):
@@ -2738,7 +2672,7 @@ function setCensusChannel(cycleKey,channel,open,{confirmed,reason,dates,expected
       const attached=['Upload','Camera'].includes(selection.method);
       if(attached!==Boolean(selection.file))throw Error('Save the selected file or choose a method without an attachment.');
       if(selection.method==='Camera'&&!['image/jpeg','image/png'].includes(selection.file.mime))
-        throw Error('Camera selection requires a fictional JPG or PNG image.');
+        throw Error('Choose a JPG or PNG picture.');
       const evidenceKind=text(selection.evidenceKind);
       if(evidenceKind&&!rule.acceptedEvidence?.includes(evidenceKind)||attached&&rule.acceptedEvidence?.length&&!evidenceKind)
         throw Error('Choose an accepted evidence type for '+rule.label+'.');
@@ -2748,7 +2682,7 @@ function setCensusChannel(cycleKey,channel,open,{confirmed,reason,dates,expected
         ...(attached?{file:documentAttachment(selection.file)}:{})};
     });
     if(evidence.reduce((bytes,row)=>bytes+(row.file?.bytes||0),0)>maximumDocumentEvidenceBytes)
-      throw Error('Keep the combined fictional evidence at or below 512 KB.');
+      throw Error('Keep all attached files together within 512 KB.');
     return evidence;
   }
   function documentPerson(input,fields,date) {
@@ -2833,7 +2767,7 @@ function setCensusChannel(cycleKey,channel,open,{confirmed,reason,dates,expected
       doc=Object.values(state.documents).find(row=>row.intentId===intentId&&
         (immediate&&row.channel==='Online'||walkIn&&row.channel==='Walk-in'&&documentPartiesAllowed(row,state,operation!=='view')));
     }else if(reference&&location.pathname?.endsWith('/track-request.html')){
-      doc=activePrivateRequest(state,reference)?.doc;
+      doc=activePrivateRequest(privateState(normalizeReference(reference)),reference)?.doc;
     }
     return doc?projectOrdinaryDocumentReceipt(doc,state):null;
   }
@@ -2846,11 +2780,30 @@ function setCensusChannel(cycleKey,channel,open,{confirmed,reason,dates,expected
     return parties.length>0&&parties.every(person=>X.canIdentifyResident(person,output))&&
       (!doc.issuance?.person||X.canIdentifyResident(doc.issuance.person,output,doc.issued));
   }
+  // As sendRegistration: kept in this tab until the server confirms it.
+  function sendDocument(doc,pin) {
+    if(BIMS.api?.shared||!BIMS.api?.submitDocument||!doc.unsent)return;
+    try {
+      BIMS.api.submitDocument(doc,pin);
+    } catch(error) {
+      if(error.status>=400&&error.status<500&&error.status!==429)commit(state=>{
+        delete state.documents[doc.id];
+        delete state.requestAccess[doc.publicReference];
+      });
+      throw error;
+    }
+    commit(state=>{
+      const kept=state.documents[doc.id];
+      delete kept.unsent;
+      for(const entry of kept.evidence)if(entry.file)delete entry.file.content;
+    });
+  }
   function intakeDocumentRequest(input,intentId,channel) {
     if(input?.declared!==true||!validRegistrationIntent(intentId))throw Error('Confirm the declaration before submitting.');
     const F=BIMS.docFlow,X=BIMS.ui;
     if(channel==='Walk-in'&&(!X?.can('documents')||!X.can('doc-receive')))throw Error('Walk-in intake permission is required.');
-    return commit(state=>{
+    let sent;
+    const result=commit(state=>{
       const prior=Object.values(state.documents).find(row=>row.publicReference&&row.intentId===intentId);
       if(prior&&prior.channel!==channel)throw Error('Use the original intake channel for this request.');
       const date=prior?.date||philippineToday();
@@ -2876,34 +2829,12 @@ function setCensusChannel(cycleKey,channel,open,{confirmed,reason,dates,expected
         if(prior.intake&&JSON.stringify(envelope)!==JSON.stringify(prior.intake)||
           !prior.intake&&Object.keys(applicant).some(key=>applicant[key]!==prior.applicant?.[key]))
           throw Error('This attempt was already submitted with different answers.');
+        sent={doc:prior,pin:state.requestAccess[prior.publicReference]?.pin};
         return {...credentialReceipt(state,prior.publicReference),type:prior.type,date,fee:prior.fee};
       }
       const reference=allocateRequestReference(state,'Document request');
-      let databaseRequest=null;
-      if(BIMS.api?.createDocumentRequest){
-        databaseRequest=BIMS.api.createDocumentRequest(
-          typeName,
-          U.fullName(subject),
-          applicant.contact||applicant.email||'',
-          applicant.purpose||'',
-          1,
-          channel==='Walk-in',
-          linked?.backendId||null
-        );
-        if(databaseRequest?.request_ref){
-          for(const entry of evidence){
-            if(entry.file?.content){
-              BIMS.api.uploadEvidence(databaseRequest.request_ref,{
-                requirement:entry.requirement,
-                file:entry.file,
-              });
-            }
-          }
-        }
-      }
-      const persistentReference=databaseRequest?.request_ref||reference;
       const staff=channel==='Walk-in'?actor():'',who=staff||'Requester (online form)';
-      const doc=F.withHistory({id:id('REQ'),publicReference:persistentReference,intentId,barangay:D.BARANGAY.name,
+      const doc=F.withHistory({id:id('REQ'),publicReference:reference,intentId,...(BIMS.api?.shared?{}:{unsent:true}),barangay:D.BARANGAY.name,
         name:U.fullName(subject),applicant,subject,flags,purok:linked?.purok||applicant.purok, type:typeName,typeId:type.id,
         configurationVersion:type.version,purpose:applicant.purpose,fee,channel,date,status:'Submitted',
         resident:current||'',staff,intake:envelope,evidence,review:{checks:{}},events:[],revision:1,
@@ -2912,10 +2843,13 @@ function setCensusChannel(cycleKey,channel,open,{confirmed,reason,dates,expected
       if(!state.documentConfigurations[type.id]?.some(version=>version.version===type.version))
         state.documentConfigurations[type.id]=F.versions(state,type.id);
       state.documents[doc.id]=doc;
-      state.requestAccess[persistentReference]={pin:databaseRequest?.private_pin||newPrivatePin(state),version:1};
+      state.requestAccess[reference]={pin:newPrivatePin(state),version:1};
+      sent={doc,pin:state.requestAccess[reference].pin};
       if(staff)log(state,'Document request received',doc.id,'Walk-in request',doc.resident);
-      return {...credentialReceipt(state,persistentReference),type:typeName,date,fee};
+      return {...credentialReceipt(state,reference),type:typeName,date,fee};
     });
+    sendDocument(sent.doc,sent.pin);
+    return result;
   }
   const submitDocumentRequest=(input,intentId)=>intakeDocumentRequest(input,intentId,'Online');
   const submitWalkInDocumentRequest=(input,intentId)=>intakeDocumentRequest(input,intentId,'Walk-in');
@@ -3072,7 +3006,8 @@ function setCensusChannel(cycleKey,channel,open,{confirmed,reason,dates,expected
     const state=read(),doc=documentRecord(state,requestId),X=BIMS.ui;
     if(!doc||!X?.can('doc-view')||!X.can('view-supporting-documents')||
         download&&!X.can('download-supporting-documents')||!documentPartiesAllowed(doc,state,download))return null;
-    return doc.evidence?.find(entry=>entry.requirement===requirement)?.file||null;
+    const file=doc.evidence?.find(entry=>entry.requirement===requirement)?.file;
+    return file?.evidenceId?{...file,content:BIMS.api.evidenceContent(file.evidenceId,download)}:file||null;
   }
   function documentSnapshot(doc,type,resident,date) {
     const person=resident||doc.subject||doc.applicant;
@@ -3088,7 +3023,7 @@ function setCensusChannel(cycleKey,channel,open,{confirmed,reason,dates,expected
     const prefix=type.prefix+'-'+date.slice(0,4)+'-';
     const occupied=[...D.documents,...Object.values(state.documents)].flatMap(row=>[row.issuance?.control,row.ref]).filter(Boolean);
     const sequence=occupied.filter(value=>value.startsWith(prefix)).reduce((max,value)=>Math.max(max,Number(value.slice(prefix.length))||0),0)+1;
-    if(!Number.isSafeInteger(sequence))throw Error('The simulated control number range is unavailable.');
+    if(!Number.isSafeInteger(sequence))throw Error('No control number is available.');
     return prefix+String(sequence).padStart(6,'0');
   }
   function changeDocumentRequest(requestId,action,input={},expectedRevision) {
@@ -3186,7 +3121,7 @@ function setCensusChannel(cycleKey,channel,open,{confirmed,reason,dates,expected
             throw Error('The verified business changed. Review the current business and prepare the document again.');
         }
         if(!doc.draft||JSON.stringify(doc.draft)!==JSON.stringify(draft))throw Error('Prepare or refresh the document using the current verified information.');
-        if(input.signed!==true)throw Error('Confirm the simulated authorized signing step before issuance.');
+        if(input.signed!==true)throw Error('Confirm that the authorized signatory has signed the document.');
         const control=documentControlNumber(type,state,date);
         doc.issuance={...draft,control,date,at,by:who};
         doc.issued=date;doc.ref=control;event.control=control;
@@ -3245,7 +3180,7 @@ function setCensusChannel(cycleKey,channel,open,{confirmed,reason,dates,expected
     });
   }
   function revisePrivateDocument(reference,input,expectedRevision) {
-    return commit(state=>{
+    const apply=state=>{
       const request=activePrivateRequest(state,reference),doc=request?.doc,F=BIMS.docFlow;
       if(!doc||doc.status!=='Needs Correction'||!doc.correction||doc.correction.officeAssisted||
           doc.revision!==expectedRevision)throw Error('This online correction is no longer available.');
@@ -3269,7 +3204,12 @@ function setCensusChannel(cycleKey,channel,open,{confirmed,reason,dates,expected
       next.history.at(-1).at=at;
       state.documents[doc.id]=next;
       return {reference:request.reference,status:next.status};
-    });
+    };
+    const key=normalizeReference(reference);
+    if(!serverRequest(key))return commit(apply);
+    // Check the answers here for clear messages; the server applies the correction itself.
+    apply(privateState(key));
+    return BIMS.api.reviseDocument(key,input,expectedRevision);
   }
   const householdIdentificationFields=[
     f('answer','Is your household already registered?','select',['Yes','No','Not sure']),
@@ -3328,30 +3268,51 @@ function setCensusChannel(cycleKey,channel,open,{confirmed,reason,dates,expected
       return review;
     });
   }
-  function registrationContent(type,address,housing,housingMode,members,submitters,samples,housePhotoProvided,proposal,declarations,contactEmails,householdClue) {
+  function registrationContent(type,address,housing,housingMode,members,submitters,samples,housePhoto,proposal,declarations,contactEmails,householdClue) {
     const byOwner=new Map();
     for(const sample of samples){
       const owner=sample.owner??sample.member;
       if(!byOwner.has(owner))byOwner.set(owner,[]);
-      byOwner.get(owner).push([sample.type,sample.sample||'']);
+      byOwner.get(owner).push([sample.type,fileMark(sample.file)]);
     }
-    return JSON.stringify({type,address,housing,housingMode,members,submitters,housePhotoProvided,proposal,householdClue,
+    return JSON.stringify({type,address,housing,housingMode,members,submitters,housePhoto:fileMark(housePhoto),proposal,householdClue,
       contactEmails:contactEmails?.some(Boolean)?contactEmails:undefined,
       declarations:declarations?.length?[...declarations].sort((a,b)=>String(a.owner).localeCompare(String(b.owner))):undefined,
       memberEvidence:members.map((_,index)=>byOwner.get(index)),householdEvidence:byOwner.get('household')},
       (_name,value)=>value&&typeof value==='object'&&!Array.isArray(value)
         ? Object.fromEntries(Object.keys(value).sort().map(key=>[key,value[key]])):value);
   }
+  // Outside the staff workspace a registration is first kept in this tab, then sent.
+  // Until the server confirms it, submitting again sends the same registration.
+  function sendRegistration(visit,rows,pin) {
+    if(BIMS.api?.shared||!BIMS.api?.submitRegistration||!visit.unsent)return;
+    try {
+      const withContent=document=>document?.file?{...document,file:{...document.file,content:pendingFiles.get(document.id)}}:document;
+      BIMS.api.submitRegistration({...visit,housePhoto:withContent(visit.housePhoto),householdEvidence:withContent(visit.householdEvidence),
+        additionalHouseholdEvidence:visit.additionalHouseholdEvidence?.map(withContent)},
+      rows.map(row=>({...row,supportingDocument:withContent(row.supportingDocument),
+        additionalSupportingDocuments:row.additionalSupportingDocuments?.map(withContent)})),pin);
+    } catch(error) {
+      if(error.status>=400&&error.status<500&&error.status!==429)commit(state=>{
+        state.visits=state.visits.filter(row=>row.id!==visit.id);
+        state.requests=state.requests.filter(row=>row.group!==visit.id);
+        delete state.requestAccess[visit.id];
+      });
+      throw error;
+    }
+    commit(state=>{delete state.visits.find(row=>row.id===visit.id).unsent;});
+    pendingFiles.clear();
+  }
   function submitRegistration(input) {
     return registerPublic(input,registrationResult);
   }
-  function registerPublic({type,address,members,housing,housingMode,declared,attachment,attachments,housePhoto,intentId,
+  function registerPublic({type,address,members,housing,housingMode,declared,attachments,housePhoto,intentId,
     enhanced=false,update,evidenceDeclarations,householdIdentification},resultFor) {
     if (declared !== true || !requestTypes.includes(type)) throw new Error('Confirm the request details before submitting.');
     if (!Array.isArray(members) || !members.length || type !== 'Household registration' && members.length !== 1) {
       throw new Error('Add the correct number of people for this request.');
     }
-    if(housePhoto!=null&&housePhoto!=='fictional-house-sample')throw Error('Select only the provided fictional house photo.');
+    if(housePhoto)housePhoto=uploadedFile(housePhoto);
     if(intentId!=null&&!validRegistrationIntent(intentId))throw Error('Use a valid registration attempt identifier.');
     const instant=new Date(),at=instant.toISOString();
     const state=read();
@@ -3389,7 +3350,7 @@ function setCensusChannel(cycleKey,channel,open,{confirmed,reason,dates,expected
     if(new Set(cleanMembers.map(member=>member.draftMemberId)).size!==cleanMembers.length)throw Error('Draft household member references must be unique.');
     const evidenceMembers=preparedUpdate?cleanMembers.map(member=>({...member,...preparedUpdate.proposal.values,dob:member.dob})):cleanMembers;
     const evidenceContext={asOf:date,type,housingMode:mode};
-    const samples=registrationSamples(attachment,attachments,evidenceMembers,cleanHousing,evidenceContext);
+    const samples=registrationSamples(attachments,evidenceMembers,cleanHousing,evidenceContext);
     const evidenceReports=readEvidenceDeclarations(evidenceDeclarations,evidenceMembers,cleanHousing,evidenceContext,samples);
     if (cleanMembers.some((member, index) => cleanMembers.slice(0, index).some(previous => exact(member, previous)))) {
       throw new Error('A member was entered more than once.');
@@ -3400,18 +3361,20 @@ function setCensusChannel(cycleKey,channel,open,{confirmed,reason,dates,expected
       const originalSamples=rows.flatMap((row,member)=>memberEvidence(row).map(document=>({...document,member})));
       originalSamples.push(...householdEvidence(prior).map(document=>({...document,owner:'household'})));
       const original=registrationContent(rows[0].type,prior.address,prior.housing,prior.housingMode,prior.members,
-        rows.map(row=>row.source.submitter),originalSamples,Boolean(prior.housePhoto),rows[0].source.updateProposal,prior.evidenceDeclarations,
+        rows.map(row=>row.source.submitter),originalSamples,prior.housePhoto?.file,rows[0].source.updateProposal,prior.evidenceDeclarations,
         rows.map(row=>row.source.contactEmail||''),prior.householdClue);
       // Older attempts did not store a public email field.
       const incomingMembers=cleanMembers.map((member,index)=>!member.email&&!Object.hasOwn(prior.members[index]||{},'email')?
         Object.fromEntries(Object.entries(member).filter(([name])=>name!=='email')):member);
-      const incoming=registrationContent(type,cleanAddress,cleanHousing,mode,incomingMembers,submitters,samples,Boolean(housePhoto),
+      const incoming=registrationContent(type,cleanAddress,cleanHousing,mode,incomingMembers,submitters,samples,housePhoto,
         preparedUpdate?.proposal,evidenceReports,contactEmails,householdClue);
       if(original!==incoming)throw Error('This attempt was already submitted with different answers. Start a new request to submit changes.');
+      sendRegistration(prior,rows,state.requestAccess[prior.id]?.pin);
       return resultFor(prior,rows,state);
     }
 
-    return commit(state => {
+    let sent;
+    const result=commit(state => {
       const open=censusCycles(state).filter(cycle=>channelAvailable(cycle,'public',date));
       const receipt=open.length===1?censusReceipt(open[0],'public',date,date,at):null;
       const reference=allocateRequestReference(state,type);
@@ -3424,20 +3387,22 @@ function setCensusChannel(cycleKey,channel,open,{confirmed,reason,dates,expected
           ...(demoIdentityFields.some(field=>member[field.n])?{identityDemo:true}:{})},reference,date),draftMemberId}));
       const sharedEvidence=[];
       for(const sample of samples){
-        const document={id:id('EVID'),type:sample.type,...(sample.sample?{sample:sample.sample}:{}),
+        const documentId=id('EVID');
+        const document={id:documentId,type:sample.type,...(sample.file?{file:keepForSending(documentId,sample.file)}:{}),
           status:'Pending Verification',receivedAt:at,history:[]};
         if(sample.owner==='household'){sharedEvidence.push({...document,owner:'household'});continue;}
         const row=rows[sample.member];
         if(!row.supportingDocument)row.supportingDocument=document;
         else (row.additionalSupportingDocuments??=[]).push(document);
       }
+      const photoId=id('PHOTO');
       const visit={
-        id: reference,date,receivedAt:at,collection:'Public registration',...(intentId?{intentId}:{}),...(receipt?{censusReceipt:receipt}:{}),
+        id: reference,date,receivedAt:at,collection:'Public registration',intentId:intentId||id('INT'),...(BIMS.api?.shared?{}:{unsent:true}),...(receipt?{censusReceipt:receipt}:{}),
         ...(contactIntake?{contactIntake:true}:{}),
         ...(householdClue?{householdClue}:{}),
         status: 'Pending Review', sourceReference: reference, household: '', dwelling: '',
         address:cleanAddress,housingMode:mode,housing:cleanHousing,members:cleanMembers,memberIds:rows.map(row=>row.id),
-        ...(housePhoto?{housePhoto:{id:id('PHOTO'),type:'Fictional dwelling photo'}}:{}),
+        ...(housePhoto?{housePhoto:{id:photoId,type:'Photo of the house',file:keepForSending(photoId,housePhoto)}}:{}),
         ...(sharedEvidence.length?{householdEvidence:sharedEvidence[0]}:{}),
         ...(sharedEvidence.length>1?{additionalHouseholdEvidence:sharedEvidence.slice(1)}:{}),
         ...(evidenceReports.length?{evidenceDeclarations:evidenceReports}:{})
@@ -3445,8 +3410,11 @@ function setCensusChannel(cycleKey,channel,open,{confirmed,reason,dates,expected
       state.visits.unshift(visit);
       state.requests.unshift(...rows);
       state.requestAccess[reference]={pin:newPrivatePin(state),version:1};
+      sent={visit,rows,pin:state.requestAccess[reference].pin};
       return resultFor(visit,rows,state);
-    },state);
+    });
+    sendRegistration(sent.visit,sent.rows,sent.pin);
+    return result;
   }
 
   const submitOnlineCensus = submitRegistration;
@@ -3465,8 +3433,6 @@ function setCensusChannel(cycleKey,channel,open,{confirmed,reason,dates,expected
     values=withSeniorAge(voterWrite({...values,ageReferenceDate:asOf}),asOf);
     const fields=activeFields(staffIntakeGroups.flatMap(([,list])=>list),values),v=clean(values,fields);
     check({...v,ageReferenceDate:asOf},fields,{asOf,today:asOf});
-    if(!BIMS.api?.createResident)throw Error('The resident database service is unavailable.');
-    BIMS.api.createResident(v);
     const item=request('Staff entry',v,{channel:'Staff entry',...reviewActor(),receivedAt:instant.toISOString(),eligibilityChecked:true},'',asOf);
     return commit(s=>{s.requests.unshift(item);log(s,'Submitted',item.id,'Staff entry');return item;});
   }
@@ -3506,7 +3472,7 @@ function setCensusChannel(cycleKey,channel,open,{confirmed,reason,dates,expected
       years.add(year||0);
       seen.set(k,years);
     };
-    for (const row of state.requests) if(row.source.channel==='Migration') add(row.source.reference,row.source.sourceRecord,row.source.year);
+    for (const row of state.requests) if(row.source.channel==='Migration'&&!row.importUndone) add(row.source.reference,row.source.sourceRecord,row.source.year);
     return (reference,record,year)=>{
       const years=seen.get(key(reference,record));
       if(years&&(years.has(0)||!year||years.has(year))) return true;
@@ -3598,7 +3564,7 @@ function setCensusChannel(cycleKey,channel,open,{confirmed,reason,dates,expected
   // Include committed records even before the screen refreshes its data array.
   const currentRecords=state=>[...new Map([...D.residents,...Object.values(state.records)].map(r=>[r.id,r])).values()].filter(r=>r.status!=='Archived');
   function identityAggregateEnabled() {
-    return isLocalDemo() && window.BIMS_CONFIG?.demo?.sensitiveIdentityAggregates === true
+    return isLocalDemo() && window.BIMS_CONFIG?.identity?.report === true
       && ['residents','sensitive','reports'].every(permission=>BIMS.ui?.can(permission));
   }
   function identityAggregate() {
@@ -3762,7 +3728,7 @@ function setCensusChannel(cycleKey,channel,open,{confirmed,reason,dates,expected
     const reviewer=privateReference?'Applicant (private request)':actor();
     const reviewAccountId=privateReference?'':BIMS.ui.reviewAccountId||'';
     const note=privateReference?'Applicant submitted requested corrections':requireReason(reason);
-    return commit(state=>{
+    const apply=state=>{
       const item=state.requests.find(row=>row.id===requestId);
       if(privateReference&&!activePrivateRequest(state,privateReference)?.rows?.includes(item)){
         throw Error('Open private access again to continue.');
@@ -3819,7 +3785,11 @@ function setCensusChannel(cycleKey,channel,open,{confirmed,reason,dates,expected
       recordDecision(state,item,'Pending Review',note,{reviewer,reviewAccountId});
       item.history.at(-1).action='Corrected submission received';
       return privateReference?{reference:privateReference,status:'Resubmitted'}:item;
-    });
+    };
+    if(!privateReference||!serverRequest(privateReference))return commit(apply);
+    // Check the answers here for clear messages; the server applies the correction itself.
+    apply(privateState(privateReference));
+    return BIMS.api.reviseRegistration(privateReference,requestId,values,clears);
   }
   function resumeReviewFields(requestId,names,reason) {
     if(!BIMS.ui?.can('review-resident'))throw Error('Review permission required.');
@@ -4348,19 +4318,7 @@ function setCensusChannel(cycleKey,channel,open,{confirmed,reason,dates,expected
         throw Error('Possible duplicate. Use Duplicate Review.');
       }
       const updated=names.has('voter')||names.has('voterLoc')?voterWrite(next,previous):next;
-      const apiValues={};
-      if(names.has('purok'))apiValues.purok=updated.purok;
-      if(names.has('contact'))apiValues.contact=updated.contact;
-      if(names.has('email'))apiValues.email=updated.email;
-      if(names.has('dob'))apiValues.dob=updated.dob;
-      let backendRevision=previous.backendRevision;
-      if(previous.backendId&&Object.keys(apiValues).length){
-        if(!BIMS.api?.updateResident)throw Error('The resident database service is unavailable.');
-        const result=BIMS.api.updateResident(previous.backendId,backendRevision,apiValues);
-        backendRevision=result.revision;
-      }
-      s.records[previous.id]=syncFlags({...preserveIdentity(updated,previous),...residentUpdate(),
-        ...(previous.backendId?{backendId:previous.backendId,backendRevision}:{})});
+      s.records[previous.id]=syncFlags({...preserveIdentity(updated,previous),...residentUpdate()});
       log(s,'Updated',previous.id,note,previous.id);
       s.audit[0].before=withoutIdentity(previous);
       s.audit[0].after=withoutIdentity(s.records[previous.id]);
@@ -4864,7 +4822,11 @@ function setCensusChannel(cycleKey,channel,open,{confirmed,reason,dates,expected
     const s=read();
     for(const r of Object.values(s.records)) {const prev=U.byId[r.id];if(prev)Object.assign(prev,r);else{D.residents.unshift(r);U.byId[r.id]=r;}}
     const resolve=id=>{let n=id;for(let i=0;i<30&&s.aliases[n];i++)n=s.aliases[n];return n;};
-    for(const k of ['households','documents','lifeEvents','users','businesses']) for(const r of Object.values(s[k])){const prev=D[k].find(x=>x.id===r.id);if(prev)Object.assign(prev,r);else D[k].unshift(r);}
+    for(const k of ['households','documents','lifeEvents','users','businesses']) {
+      const known=new Map();
+      for(const x of D[k])if(!known.has(x.id))known.set(x.id,x);
+      for(const r of Object.values(s[k])){const prev=known.get(r.id);if(prev)Object.assign(prev,r);else{D[k].unshift(r);known.set(r.id,r);}}
+    }
     for(const h of D.households){h.members=[...new Set(h.members.map(resolve))];h.head=resolve(h.head);h.size=h.members.length;h.headName=U.byId[h.head]?U.fullName(U.byId[h.head]):h.headName;}
     for(const k of ['documents','lifeEvents','farmers'])for(const r of D[k]){r.resident=resolve(r.resident);if(U.byId[r.resident]&&r.name)r.name=U.fullName(U.byId[r.resident]);}
     for (const business of D.businesses) {
@@ -4901,8 +4863,8 @@ function setCensusChannel(cycleKey,channel,open,{confirmed,reason,dates,expected
     publicCopyAllows,censusFieldsForEntry,censusRelationshipField,reviewHouseholdHead,submitterRoles,updateCategoryChoices,updatePersonGroups,relationshipProposalFields,requiresSecretaryReview,updateNeedsRelationshipWorkflow,
     censusPersonnel,staffAccountComparison,saveStaffAccount,canEnumerate,assignedEnumerator,saveEnumerator,assignEnumerator,configureCensus,setCensusChannel,transitionCensus,reopenCensus,censusPeriodIssues,meaningfulReason,confirmCensusEligibility,correctCensus,censusMethods,
     censusReport,censusPrintData,latestCensusReport,censusRevisionMembers,submitRegistration,registrationReceipt,onlineAddressFields,registrationAddressFields,registrationHousingGroups,incomeRanges,contactLabels,normalizeMobile,exposedChoice,onlinePersonGroups,onlinePersonFields,onlineHousingGroups,onlineHousingFields,housingReportGroups,housingReportFields,housingModeLabels,publicHousingMode,occupancyIndex,currentOccupancies,moveIn,moveOut,reviewHousing,registrationGroups,checkOnlineMember,submitOnlineCensus,publicGroups,publicFields,staffGroups,staffIntakeGroups,staffHistoryGroups,staffFields,personGroups,censusPersonFields,censusIntakeFields,housingGroups,housingFields,updateField,requestTypes,csvFields,migrationReferences,migrationDates,migrationKinds,prepareMigration,migrationKey,historicalMigration,migrationLinkOnly,eligibleMigrationLinks,approveMigrationLinks,
-    identityPreviewFields,residentEditGroups,sampleDocument,sampleEvidencePdf,sampleHousePhoto,sampleNationalId,nationalIdEvidenceType,nationalIdApplicable,nationalIdDemoAvailable:isLocalDemo,supportingExamples,incomeSummary,evidenceAvailability,evidencePurpose,evidenceApplicable,housePhotoForSubmission,submissionEvidence,supportingDocumentTypes,documentStatuses,reviewMethods,verificationSections,verificationStatuses,
-    canViewDocuments,canReviewDocuments,documentForSubmission,profileDocuments,supportingSampleForSubmission,previewSupportingDocument,downloadSupportingDocument,
+    residentEditGroups,nationalIdEvidenceType,nationalIdApplicable,supportingExamples,incomeSummary,evidenceAvailability,evidencePurpose,evidenceApplicable,housePhotoForSubmission,submissionEvidence,supportingDocumentTypes,documentStatuses,reviewMethods,verificationSections,verificationStatuses,
+    canViewDocuments,canReviewDocuments,documentForSubmission,profileDocuments,supportingFile,
     reviewSupportingDocument,reviewVerificationComparison,saveReviewChecks,verifyResident,decisionQueue,verificationProgress,requestCorrections,correctionReasons,rejectionReasons,officeCorrectionTopics,
     read,commit:commitShared,log,id,age,isAdult,seniorAgeStatus,withSeniorAge,withCurrentAges,philippineToday,population,populationAgeLabels,identifiableAgeAllowed,isoToday,clean,validate,check,matches,matchIndex,duplicatePairs,exact,verifiedIdentityMatch,pendingMatches,canViewDecisionNotes,canViewReviewAudit,isSelfReview,canField,activeFields,fromRecord,submit,submitHousehold,submitStaff,stageImport,checkIssues,decide,mergePending,reopen,linkCorrection,saveResident,saveVisit,mergeResidents,isFarmer,farmProfile,farmingTypes,relationships,selections,fieldActive,normalizeImport,businessStatuses,businessCategories,businessLocations,isLocalEstablishment,saveBusiness,applyRecords,validDate,actor,verifiedResidents,hasVerifiedIdentity,voterLabels,voterClassification,voterReviewNeeded,voterSummary,canDiscloseVoterCounts,displayField,identityAggregateEnabled,identityAggregate};
 })();

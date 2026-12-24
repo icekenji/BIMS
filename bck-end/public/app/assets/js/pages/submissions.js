@@ -117,13 +117,12 @@
       W.submissionEvidence(item.id,state,true).map(entry=>entry.document.id):[]);
     return H.section('Supporting Documents and Pictures',entries.map(({document,owner,scope,reviewable},index)=>{
       const choices=document.status==='Under Review'?['Verified','Invalid','Replacement Required']:['Under Review'];
-      const previewState=document.sample==='none'?'No file submitted':document.sample==='missing'?'Attachment unavailable':
-        document.sample&&!['pdf','national-id','house-photo'].includes(document.sample)?'Unsupported file type':'Document available';
+      const previewState=document.file?'Document available':'No file submitted';
       return '<section class="workflow-member workflow-stack" data-document-card="'+X.esc(document.id)+'"><h4>'+H.value(document.type)+'</h4>'+
         H.kv([['Belongs to',owner],['Purpose',scope==='dwelling'?'Reported dwelling':W.evidencePurpose(document.type)],
           ['File',previewState]])+H.documentMetadata({...document,status:document.status||(scope==='dwelling'?'For review':'Pending Verification')},{readableDates:true})+
-        '<div class="workflow-actions">'+(previewState==='Document available'?'<button class="btn sm" type="button" data-preview-evidence>View sample</button>'+
-          (downloadable.has(document.id)?'<button class="btn sm" type="button" data-download-evidence>Download sample</button>':''):'')+
+        '<div class="workflow-actions">'+(previewState==='Document available'?'<button class="btn sm" type="button" data-preview-evidence>View file</button>'+
+          (downloadable.has(document.id)?'<button class="btn sm" type="button" data-download-evidence>Download file</button>':''):'')+
         (pendingAttachmentCorrection(document)&&item.status==='Pending Review'?'<button class="btn sm" type="button" data-evidence-correction>Open submission decision</button>':'')+'</div>'+
         (reviewable?'<details><summary>Review document</summary><div class="grid-form verification-method">'+H.fields([
           {n:'status',l:'Document decision',t:'select',o:choices},
@@ -204,8 +203,7 @@
     const represented=new Set(entries.map(({scope,document})=>scope+'|'+document.type));
     const statuses=entries.map(({document,scope})=>H.kv([
       ['Owner',scope==='household'?'Household':'This resident'],['Purpose',W.evidencePurpose(document.type)],['Reported type',document.type],
-      ['Availability',document.sample==='none'?'Declaration saved — no file attached':
-        document.sample==='missing'?'Attachment unavailable':'File attached'],
+      ['Availability',document.file?'File attached':'Declaration saved — no file attached'],
       ['Verification status',document.status||'Pending Verification']
     ]));
     if(W.canViewDocuments()){
@@ -315,7 +313,7 @@
     let mode=initialMode&&choices.some(c=>c[0]===initialMode)?initialMode:proposal||historical||exactOfficial?'link':
       mergeable.length&&W.mayMergePending(item)?'merge':found.length||exactPending||item.type==='Update request'?'link':'new';
     const matchSummary=(found.length||pendingFound.length)&&item.status==='Pending Review'?'<div class="notice gold"><div><strong>Possible duplicate detected</strong><p>'+found.length+' official '+(found.length===1?'record':'records')+' · '+pendingFound.length+' other pending '+(pendingFound.length===1?'submission':'submissions')+'. Compare the identity before making a decision.</p></div></div>':'';
-    const noEvidence=![item.supportingDocument,...(item.additionalSupportingDocuments||[])].some(document=>document&&document.sample!=='none');
+    const noEvidence=![item.supportingDocument,...(item.additionalSupportingDocuments||[])].some(document=>document?.file);
     const inapplicable=[...(item.type==='New registration'&&!visit?.householdClue&&visit?.housingMode!=='report'?['household']:[]),
       ...(noEvidence&&!visit?.householdEvidence&&!visit?.housePhoto?['evidence']:[])];
     const routine={guided:true,inapplicable,detailed:[]};
@@ -847,10 +845,15 @@
         const documentId=card.dataset.documentCard,feedback=card.querySelector('[data-document-issue]');
         try{
           if(e.target.closest('[data-preview-evidence]')){
-            const sample=W.supportingSampleForSubmission(item.id,documentId);
-            X.modal({title:'Fictional supporting document',body:H.evidencePreview(sample,'Attachment missing or inaccessible.')});
+            const file=W.supportingFile(item.id,documentId);
+            if(!file)throw Error('This file is not available to your account.');
+            BIMS.docFlow.previewAttachment(file);
           }
-          if(e.target.closest('[data-download-evidence]'))H.downloadSample(W.downloadSupportingDocument(item.id,documentId));
+          if(e.target.closest('[data-download-evidence]')){
+            const file=W.supportingFile(item.id,documentId,true);
+            if(!file)throw Error('Supporting document download permission required.');
+            H.downloadFile(file);
+          }
           if(e.target.closest('[data-evidence-correction]')){
             const choice=m.$('[name=decision][value="Needs Correction"]');
             if(choice){

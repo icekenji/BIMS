@@ -44,6 +44,9 @@ final class Database
                 PDO::ATTR_EMULATE_PREPARES   => false, // true prepared statements
                 PDO::ATTR_STRINGIFY_FETCHES  => false,
             ]);
+            // Same clock as PHP, and refuse (rather than silently cut or blank) values
+            // that do not fit their column.
+            self::$pdo->exec("SET time_zone = '" . date('P') . "', sql_mode = CONCAT(@@sql_mode, ',STRICT_TRANS_TABLES')");
         } catch (PDOException $e) {
             // Never echo driver errors (may reveal credentials/paths) — log safely.
             error_log('[BIMS] DB connection failed: ' . $e->getMessage());
@@ -81,10 +84,16 @@ final class Database
         return (int) self::pdo()->lastInsertId();
     }
 
-    /** Transactional closure: begin, commit, roll back on throw. */
+    /**
+     * Transactional closure: begin, commit, roll back on throw. Inside an
+     * open transaction the closure joins it; the outermost call commits.
+     */
     public static function transaction(callable $fn): mixed
     {
         $pdo = self::pdo();
+        if ($pdo->inTransaction()) {
+            return $fn($pdo);
+        }
         $pdo->beginTransaction();
         try {
             $result = $fn($pdo);

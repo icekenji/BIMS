@@ -12,7 +12,28 @@ namespace Bims\Security;
 
 final class PasswordHasher
 {
-    private const ALGO = PASSWORD_ARGON2ID; // PHP falls back is not automatic; see make()
+    /** Why a chosen password is not acceptable, or null when it is. */
+    public static function problem(string $plain): ?string
+    {
+        return match (true) {
+            strlen($plain) < 12   => 'Use at least 12 characters.',
+            strlen($plain) > 128  => 'Use at most 128 characters.',
+            !preg_match('/[A-Z]/', $plain) || !preg_match('/[a-z]/', $plain) || !preg_match('/\d/', $plain)
+                                  => 'Include an uppercase letter, a lowercase letter and a number.',
+            default               => null,
+        };
+    }
+
+    /** A random password that is easy to read out: no look-alike characters. */
+    public static function temporary(): string
+    {
+        $pick = static fn (string $from): string => $from[random_int(0, strlen($from) - 1)];
+        $groups = [];
+        for ($i = 0; $i < 4; $i++) {
+            $groups[] = $pick('ABCDEFGHJKMNPQRSTUVWXYZ') . $pick('abcdefghjkmnpqrstuvwxyz') . $pick('abcdefghjkmnpqrstuvwxyz') . $pick('23456789');
+        }
+        return implode('-', $groups);
+    }
 
     public static function make(string $plain): string
     {

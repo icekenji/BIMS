@@ -4,7 +4,7 @@ declare(strict_types=1);
  * router.php — PHP built-in dev server router (BIMS demo).
  *
  * Serves BOTH the API and the real frontend from one origin:
- *   - Existing files under public/ (the app/ frontend, console.html,
+ *   - Existing files under public/ (the app/ frontend,
  *     static assets) are served directly by returning false.
  *   - Everything else (/api/*, /public/api/*) goes to index.php,
  *     the front controller.

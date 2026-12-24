@@ -23,6 +23,7 @@ declare(strict_types=1);
 use Bims\Config\Config;
 use Bims\Core\Database;
 use Bims\Models\AuditLog;
+use Bims\Security\PasswordHasher;
 
 require dirname(__DIR__) . '/autoload.php';
 Config::load(dirname(__DIR__) . '/.env');
@@ -41,19 +42,13 @@ if ($username === '') {
 
 if ($password === null || $password === '') {
     echo "Enter a new password for '{$username}' (input is hidden where supported):\n";
-    $password = (string) fgets(STDIN, 1024);
+    $password = rtrim((string) fgets(STDIN, 1024), "\r\n");
 }
 
-// Enforce a minimum bar so a weak credential is never baked in.
-if (strlen($password) < 12) {
-    fwrite(STDERR, "Password must be at least 12 characters. Aborted.\n");
+$problem = PasswordHasher::problem($password);
+if ($problem !== null) {
+    fwrite(STDERR, $problem . " Aborted.\n");
     exit(2);
-}
-foreach (['A-Z', 'a-z', '0-9'] as $class) {
-    if (preg_match("/[" . $class . "]/", $password) === 0) {
-        fwrite(STDERR, "Password must contain an uppercase letter, a lowercase letter, and a digit. Aborted.\n");
-        exit(2);
-    }
 }
 
 // Argon2id where the build supports it; otherwise the portable bcrypt default.

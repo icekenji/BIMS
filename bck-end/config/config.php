@@ -47,6 +47,9 @@ final class Config
         foreach ($_ENV as $k => $v) {
             self::$env[$k] = (string) $v;
         }
+
+        // One clock for the whole system: Database applies the same offset.
+        date_default_timezone_set(self::$env['APP_TIMEZONE'] ?? 'Asia/Manila');
     }
 
     /** Get a config value using dot notation, e.g. Config::get('DB_HOST'). */
@@ -82,6 +85,22 @@ final class Config
             );
         }
         return $decoded;
+    }
+
+    /**
+     * For command-line scripts that migrate, back up or restore: use the account
+     * DB_ADMIN_USER from here on, also in programs they start. The website never
+     * calls this. Without DB_ADMIN_USER, DB_USER does everything.
+     */
+    public static function useMaintenanceAccount(): void
+    {
+        if ((string) self::get('DB_ADMIN_USER') === '') {
+            return;
+        }
+        foreach (['DB_USER' => 'DB_ADMIN_USER', 'DB_PASS' => 'DB_ADMIN_PASS'] as $key => $source) {
+            self::$env[$key] = (string) self::get($source);
+            putenv($key . '=' . self::$env[$key]);
+        }
     }
 
     /** Connection settings as a plain array for Database. */

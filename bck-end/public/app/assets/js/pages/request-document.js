@@ -62,7 +62,7 @@
         ...(rows.length?[{title:'Applicable supporting requirements',fields:rows}]:[])]};
     form.innerHTML='<div class="panel-b workflow-stack"><h2 tabindex="-1">Review your request</h2>'+
       H.printableMarkup(preview)+
-      '<label class="check"><input type="checkbox" name="declared"><span>I confirm the details are accurate and understand that staff must verify this request. The information and files are fictional.</span></label>'+
+      '<label class="check"><input type="checkbox" name="declared"><span>I confirm the details are accurate and understand that staff must verify this request.</span></label>'+
       feedback+'</div>'+reviewActions+'<button type="button" class="btn" data-back>'+X.icon('arrow-left')+'Edit request</button>'+
       '<button type="submit" class="btn primary">Submit request</button></div>';
     form.querySelector('[data-back]').onclick=showIntake;

@@ -3,9 +3,6 @@
    ---------------------------------------------------------
    Answers common questions instantly from the barangay's own
    information (documents, fees, registration, office hours).
-   "Message the barangay office" is a front-end demo: the backend
-   team should connect it to an authenticated API endpoint and
-   display staff replies from the persistent service.
    ========================================================= */
 (function () {
   const X = BIMS.ui, D = BIMS.data;
@@ -114,10 +111,10 @@
     verify: { a: () => 'Contact the barangay office to check a document. Bring the document or its control number.', q: ["Office hours and contact"] },
     contact: { a: () => `Visit <a href="index.html#office">Barangay ${X.esc(D.BARANGAY.name)}</a> for assistance.`, q: ["How do I submit resident information?"] },
     password: { a: () => 'Residents use the public form without a password.', q: ["How do I submit resident information?"] },
-    privacy: { a: () => 'Use fictional information in this workspace. For official requests, contact the barangay office.', q: ["Office hours and contact"] },
-    thanks: { a: () => `You're welcome! Anything else I can help with?`, q: ["What is available in Phase 1?", "Office hours and contact"] },
+    privacy: { a: () => 'Only authorized staff can open the details and files you submit. For questions about your personal information, contact the barangay office.', q: ["Office hours and contact"] },
+    thanks: { a: () => `You're welcome! Anything else I can help with?`, q: ["What can I do online?", "Office hours and contact"] },
     hello: { a: () => `Hello! 😊  What would you like to know?`, q: null },
-    unknown: { a: () => `I don't have confirmed information for that yet. Please contact the barangay office for official requirements, fees, schedules and procedures.`, q: ["What is available in Phase 1?", "How do I submit resident information?", "Office hours and contact"] },
+    unknown: { a: () => `I don't have confirmed information for that yet. Please contact the barangay office for official requirements, fees, schedules and procedures.`, q: ["What can I do online?", "How do I submit resident information?", "Office hours and contact"] },
   };
   const MATCH = [
     [/what can i do|feature|online|system/i, "features"],

@@ -104,7 +104,7 @@ final class Validator
     /** Date that must not be in the future (birth dates, event dates). */
     public function pastDate(): self
     {
-        if ($this->date()->hasError($this->current)) {
+        if ($this->currentValue === null || $this->currentValue === '' || $this->date()->hasError($this->current)) {
             return $this;
         }
         $v = (string) $this->currentValue;
