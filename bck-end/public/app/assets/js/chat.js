@@ -190,7 +190,7 @@
     root.appendChild(panel);
     body = panel.querySelector(".hd-body");
     const ta = panel.querySelector("textarea"), send = panel.querySelector(".hd-form button");
-    const greet = () => { body.innerHTML = `<div class="hd-day">Today</div>`; addBot(" 👋  Hello and welcome to the <b>${X.esc(D.BARANGAY.name)}</b> online services! How can we help you today?", A.menu.q); };
+    const greet = () => { body.innerHTML = `<div class="hd-day">Today</div>`; addBot(` 👋  Hello and welcome to the <b>Barangay ${X.esc(D.BARANGAY.name)}</b> online services! How can we help you today?`, A.menu.q); };
     greet();
     ta.addEventListener("input", () => { send.disabled = !ta.value.trim(); ta.style.height = "auto"; ta.style.height = Math.min(ta.scrollHeight, 110) + "px"; });
     ta.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); panel.querySelector(".hd-form").requestSubmit(); } });
